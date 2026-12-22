@@ -1,0 +1,43 @@
+"""Provider-agnostic data models shared by every cloud provider and the reporter."""
+
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+
+
+class Severity(StrEnum):
+    CRITICAL = "CRITICAL"
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+
+    @property
+    def rank(self) -> int:
+        """Higher is more severe. Used for sorting and for --fail-on thresholds."""
+        return _SEVERITY_RANK[self]
+
+
+_SEVERITY_RANK = {
+    Severity.CRITICAL: 4,
+    Severity.HIGH: 3,
+    Severity.MEDIUM: 2,
+    Severity.LOW: 1,
+}
+
+
+@dataclass
+class Finding:
+    provider: str  # e.g., "aws" or "azure"
+    rule_id: str  # e.g., "AWS-IAM-001"
+    severity: Severity
+    resource_type: str  # e.g., "IAMPolicy", "IAMRole", "IAMUser"
+    resource_name: str
+    resource_id: str  # ARN for AWS, Resource ID for Azure
+    title: str
+    description: str
+    remediation: str
+    metadata: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        data["severity"] = self.severity.value
+        return data
