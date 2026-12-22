@@ -1,0 +1,52 @@
+# iam-outpost
+
+A multi-cloud IAM governance and least-privilege auditing CLI built in Python and Bash. v1 audits AWS IAM; Azure RBAC / Entra ID is planned for v2.
+
+## Checks (AWS)
+
+| Rule | Severity | What it flags |
+|---|---|---|
+| `AWS-IAM-001` | CRITICAL / HIGH | Customer-managed policies that allow `*` (CRITICAL) or a whole service, such as `s3:*` (HIGH) |
+| `AWS-IAM-002` | CRITICAL / HIGH | Role trust policies that any principal can assume (CRITICAL), or that another account's root can assume without `sts:ExternalId` (HIGH) |
+| `AWS-IAM-003` | HIGH | Users with a console password and no MFA device |
+| `AWS-IAM-004` | HIGH / MEDIUM | Active access keys older than 90 days (HIGH), or never used and older than 30 days (MEDIUM) |
+
+## Install
+
+Requires Python 3.11+.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Git Bash on Windows: source .venv/Scripts/activate
+pip install -e ".[dev]"
+```
+
+## Usage
+
+```bash
+iam_outpost                                  # default AWS credentials, table output
+iam_outpost --profile prod --output json
+iam_outpost --fail-on HIGH                   # exit 1 if any finding is HIGH or CRITICAL
+iam_outpost --verbose                        # debug logging to stderr
+```
+
+Exit codes: `0` no finding at or above `--fail-on`, `1` threshold met, `2` error (for example missing credentials or access denied).
+
+The scan only reads IAM. It needs `iam:List*`, `iam:Get*` and `sts:GetCallerIdentity`; the AWS-managed `SecurityAudit` policy covers these.
+
+### Full audit script
+
+`scripts/run_audit.sh` checks your AWS credentials, runs `ruff` and `pytest`, then runs the scan:
+
+```bash
+scripts/run_audit.sh --profile prod --output json -- --fail-on HIGH
+```
+
+## Development
+
+```bash
+ruff check .
+pytest -v
+```
+
+Tests use [moto](https://github.com/getmoto/moto) and make no calls to real AWS.
