@@ -1,66 +1,345 @@
+"""AWS IAM provider (v1): least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-004."""
+
+import json
 import logging
+import re
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import unquote
+
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
+
+from iam_outpost.models import Finding, Severity
+from iam_outpost.providers.base import CloudProvider
 
 logger = logging.getLogger(__name__)
 
-def normalize_to_list(value: str | list[str] | None) -> list[str]:
-    """AWS IAM JSON allows Action/Resource to be a string or a list."""
+STALE_KEY_DAYS = 90
+UNUSED_KEY_DAYS = 30
+
+# An account's root principal: "arn:aws:iam::123456789012:root", or the bare account ID.
+_ROOT_PRINCIPAL = re.compile(r"^(?:arn:aws[\w-]*:iam::)?(\d{12})(?::root)?$")
+
+
+def normalize_to_list(value: Any) -> list:
+    """IAM policy JSON allows Statement, Action, Resource and Principal to be a value or a list."""
     if value is None:
         return []
-    return [value] if isinstance(value, str) else value
+    if isinstance(value, (str, dict)):
+        return [value]
+    return list(value)
+
+
+def parse_policy_document(document: str | dict) -> dict:
+    """boto3 usually decodes policy documents, but the raw API returns URL-encoded JSON."""
+    if isinstance(document, str):
+        return json.loads(unquote(document))
+    return document
+
 
 def find_wildcard_statements(policy_doc: dict) -> list[dict]:
-    """Inspect an IAM policy document for Allow statements with '*' actions."""
-    findings = []
-    for stmt in policy_doc.get("Statement", []):
+    """Allow statements granting every action ("*") or every action of a service ("s3:*")."""
+    risky = []
+    for stmt in normalize_to_list(policy_doc.get("Statement")):
         if stmt.get("Effect") != "Allow":
             continue
         actions = normalize_to_list(stmt.get("Action"))
-        resources = normalize_to_list(stmt.get("Resource"))
-        risky_actions = [a for a in actions if a == '*' or a.endswith(":*")]
-        if risky_actions:
-            findings.append({
+        full = [a for a in actions if a in ("*", "*:*")]
+        service = [a for a in actions if a not in full and a.endswith(":*")]
+        if not (full or service):
+            continue
+        risky.append(
+            {
                 "sid": stmt.get("Sid", "NoSid"),
-                "risky_actions": risky_actions,
-                "resources": resources,
-            })
-    return findings
-    
-def scan_customer_managed_policies(session: boto3.Session) -> list[dict]:
-    """Scan all customer-managed IAM policies in the account."""
-    iam = session.client("iam")
-    results = []
-    
-    try:
-        paginator = iam.get_paginator("list_policies")
-        # Scope='Local' filters out default AWS-managed policies
-        for page in paginator.paginate(Scope="Local"):
-            for policy in page.get("Policies", []):
-                arn = policy["Arn"]
-                version_id = policy["DefaultVersionId"]
-                
+                "severity": (Severity.CRITICAL if full else Severity.HIGH).value,
+                "wildcard_actions": full + service,
+                "resources": normalize_to_list(stmt.get("Resource")),
+            }
+        )
+    return risky
+
+
+def _has_external_id(stmt: dict) -> bool:
+    conditions = stmt.get("Condition") or {}
+    return any(
+        key.lower() == "sts:externalid"
+        for operator_block in conditions.values()
+        for key in operator_block
+    )
+
+
+def find_risky_trust_statements(trust_doc: dict, own_account_id: str | None) -> list[dict]:
+    """Trust policy statements letting anyone, or another account without an ExternalId, assume."""
+    risky = []
+    for stmt in normalize_to_list(trust_doc.get("Statement")):
+        if stmt.get("Effect") != "Allow":
+            continue
+        principal = stmt.get("Principal")
+        aws_principals = (
+            normalize_to_list(principal.get("AWS")) if isinstance(principal, dict) else []
+        )
+        sid = stmt.get("Sid", "NoSid")
+
+        if principal == "*" or "*" in aws_principals:
+            risky.append(
+                {
+                    "sid": sid,
+                    "severity": Severity.CRITICAL.value,
+                    "principal": "*",
+                    "reason": "Any AWS principal can assume this role",
+                }
+            )
+            continue
+
+        if _has_external_id(stmt):
+            continue
+        for p in aws_principals:
+            match = _ROOT_PRINCIPAL.match(p)
+            if match and match.group(1) != own_account_id:
+                risky.append(
+                    {
+                        "sid": sid,
+                        "severity": Severity.HIGH.value,
+                        "principal": p,
+                        "reason": f"Account {match.group(1)} can assume this role "
+                        "without an sts:ExternalId condition",
+                    }
+                )
+    return risky
+
+
+def _worst(statements: list[dict]) -> Severity:
+    severities = [Severity(stmt["severity"]) for stmt in statements]
+    return max(severities, key=lambda sev: sev.rank)
+
+
+class AWSProvider(CloudProvider):
+    def __init__(
+        self,
+        profile: str | None = None,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.profile = profile
+        self.session = boto3.Session(profile_name=profile)
+        self.iam = self.session.client("iam")
+        # Injectable so tests can age access keys without waiting 90 days.
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._users: list[dict] | None = None
+
+    @property
+    def provider_name(self) -> str:
+        return "aws"
+
+    def run_all_checks(self) -> list[Finding]:
+        checks = (
+            self.check_customer_managed_policies,
+            self.check_role_trust_policies,
+            self.check_users_without_mfa,
+            self.check_access_keys,
+        )
+        findings: list[Finding] = []
+        for check in checks:
+            logger.debug("Running %s", check.__name__)
+            try:
+                findings.extend(check())
+            except ClientError as err:
+                # Listing failed (e.g. AccessDenied): the scan would be incomplete, so stop.
+                logger.critical("%s failed: %s", check.__name__, err)
+                raise
+        return self.sort_findings(findings)
+
+    # -- helpers ---------------------------------------------------------------------------
+
+    def _paginate(self, operation: str, result_key: str, **kwargs: Any) -> Iterator[dict]:
+        for page in self.iam.get_paginator(operation).paginate(**kwargs):
+            yield from page.get(result_key, [])
+
+    def _list_users(self) -> list[dict]:
+        if self._users is None:
+            self._users = list(self._paginate("list_users", "Users"))
+            logger.debug("Found %d IAM users", len(self._users))
+        return self._users
+
+    def _account_id(self) -> str | None:
+        try:
+            return self.session.client("sts").get_caller_identity()["Account"]
+        except (ClientError, BotoCoreError) as err:
+            logger.warning(
+                "Could not determine the account ID (%s); every root principal in a trust "
+                "policy will be treated as cross-account.",
+                err,
+            )
+            return None
+
+    def _finding(self, **kwargs: Any) -> Finding:
+        return Finding(provider=self.provider_name, **kwargs)
+
+    # -- AWS-IAM-001 -----------------------------------------------------------------------
+
+    def check_customer_managed_policies(self) -> list[Finding]:
+        findings = []
+        for policy in self._paginate("list_policies", "Policies", Scope="Local"):
+            arn = policy["Arn"]
+            try:
+                version = self.iam.get_policy_version(
+                    PolicyArn=arn, VersionId=policy["DefaultVersionId"]
+                )
+            except ClientError as err:
+                logger.error("Failed reading policy %s: %s", arn, err)
+                continue
+
+            risky = find_wildcard_statements(
+                parse_policy_document(version["PolicyVersion"]["Document"])
+            )
+            if not risky:
+                continue
+            actions = sorted({action for stmt in risky for action in stmt["wildcard_actions"]})
+            attachments = policy.get("AttachmentCount", 0)
+            findings.append(
+                self._finding(
+                    rule_id="AWS-IAM-001",
+                    severity=_worst(risky),
+                    resource_type="IAMPolicy",
+                    resource_name=policy["PolicyName"],
+                    resource_id=arn,
+                    title="Customer-managed policy grants wildcard actions",
+                    description=f"Allows {', '.join(actions)}; "
+                    f"attached to {attachments} identities.",
+                    remediation="Replace wildcard actions with the specific actions the "
+                    "workload needs. IAM Access Analyzer can generate a policy from "
+                    "CloudTrail activity.",
+                    metadata={"attachment_count": attachments, "statements": risky},
+                )
+            )
+        return findings
+
+    # -- AWS-IAM-002 -----------------------------------------------------------------------
+
+    def check_role_trust_policies(self) -> list[Finding]:
+        own_account_id = self._account_id()
+        findings = []
+        for role in self._paginate("list_roles", "Roles"):
+            trust_doc = parse_policy_document(role.get("AssumeRolePolicyDocument") or {})
+            risky = find_risky_trust_statements(trust_doc, own_account_id)
+            if not risky:
+                continue
+            findings.append(
+                self._finding(
+                    rule_id="AWS-IAM-002",
+                    severity=_worst(risky),
+                    resource_type="IAMRole",
+                    resource_name=role["RoleName"],
+                    resource_id=role["Arn"],
+                    title="Role trust policy is over-permissive",
+                    description=". ".join(s["reason"] for s in risky) + ".",
+                    remediation="Restrict the trust policy to specific principal ARNs. For "
+                    "third-party access, require an sts:ExternalId condition.",
+                    metadata={"statements": risky},
+                )
+            )
+        return findings
+
+    # -- AWS-IAM-003 -----------------------------------------------------------------------
+
+    def check_users_without_mfa(self) -> list[Finding]:
+        findings = []
+        for user in self._list_users():
+            name = user["UserName"]
+            try:
+                self.iam.get_login_profile(UserName=name)
+            except ClientError as err:
+                if err.response.get("Error", {}).get("Code") == "NoSuchEntity":
+                    continue  # No console password: an API-only user.
+                logger.error("Failed reading login profile for %s: %s", name, err)
+                continue
+
+            try:
+                mfa_devices = list(self._paginate("list_mfa_devices", "MFADevices", UserName=name))
+            except ClientError as err:
+                logger.error("Failed listing MFA devices for %s: %s", name, err)
+                continue
+            if mfa_devices:
+                continue
+            findings.append(
+                self._finding(
+                    rule_id="AWS-IAM-003",
+                    severity=Severity.HIGH,
+                    resource_type="IAMUser",
+                    resource_name=name,
+                    resource_id=user["Arn"],
+                    title="Console user has no MFA device",
+                    description=f"{name} can sign in to the AWS console with only a password.",
+                    remediation="Enable an MFA device for this user, or remove the console "
+                    "password if the user only needs API access.",
+                )
+            )
+        return findings
+
+    # -- AWS-IAM-004 -----------------------------------------------------------------------
+
+    def check_access_keys(self) -> list[Finding]:
+        now = self._clock()
+        findings = []
+        for user in self._list_users():
+            name = user["UserName"]
+            try:
+                keys = list(self._paginate("list_access_keys", "AccessKeyMetadata", UserName=name))
+            except ClientError as err:
+                logger.error("Failed listing access keys for %s: %s", name, err)
+                continue
+
+            for key in keys:
+                if key.get("Status") != "Active":
+                    continue
+                key_id = key["AccessKeyId"]
+                age_days = (now - key["CreateDate"]).days
+                if age_days <= UNUSED_KEY_DAYS:
+                    continue
+
                 try:
-                    version = iam.get_policy_version(
-                        PolicyArn=arn, VersionId=version_id
-                    )
-                    doc = version["PolicyVersion"]["Document"]
-                    risky_stmts = find_wildcard_statements(doc)
-                    
-                    if risky_stmts:
-                        results.append({
-                            "policy_name": policy["PolicyName"],
-                            "policy_arn": arn,
-                            "attachment_count": policy["AttachmentCount"],
-                            "findings": risky_stmts,
-                        })
+                    last_used = self.iam.get_access_key_last_used(AccessKeyId=key_id)[
+                        "AccessKeyLastUsed"
+                    ].get("LastUsedDate")
                 except ClientError as err:
-                    logger.error("Failed reading policy %s: %s", arn, err)
+                    logger.error("Failed reading last use of key %s: %s", key_id, err)
+                    last_used = None
 
-    except ClientError as err:
-        logger.critical("IAM enumeration failed: %s", err)
-        raise
+                if age_days > STALE_KEY_DAYS:
+                    severity = Severity.HIGH
+                    title = f"Active access key older than {STALE_KEY_DAYS} days"
+                    description = f"Key {key_id} for {name} was created {age_days} days ago."
+                elif last_used is None:
+                    severity = Severity.MEDIUM
+                    title = "Active access key has never been used"
+                    description = (
+                        f"Key {key_id} for {name} was created {age_days} days ago "
+                        "and has never been used."
+                    )
+                else:
+                    continue
 
-    return results     
-        
-    
+                findings.append(
+                    self._finding(
+                        rule_id="AWS-IAM-004",
+                        severity=severity,
+                        resource_type="IAMAccessKey",
+                        resource_name=f"{name}/{key_id}",
+                        resource_id=key_id,
+                        title=title,
+                        description=description,
+                        remediation="Rotate the key, or deactivate and delete it if it is "
+                        "no longer needed. Prefer IAM roles or IAM Identity Center over "
+                        "long-lived keys.",
+                        metadata={
+                            "user_name": name,
+                            "user_arn": user["Arn"],
+                            "age_days": age_days,
+                            "created": key["CreateDate"].isoformat(),
+                            "last_used": last_used.isoformat() if last_used else None,
+                        },
+                    )
+                )
+        return findings
