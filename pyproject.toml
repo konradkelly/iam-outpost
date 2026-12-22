@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iam_outpost"
+version = "0.1.0"
+description = "Multi-cloud IAM governance and least-privilege auditing CLI built in Python and Bash."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "Your Name" }
+]
+keywords = ["aws", "azure", "iam", "security", "sre", "devops", "cli", "governance"]
+dependencies = [
+    "boto3>=1.35.0",
+    "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+azure = [
+    "azure-identity>=1.17.0",
+    "azure-mgmt-authorization>=4.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "moto[iam,sts]>=5.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+iam_outpost = "iam_outpost.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
