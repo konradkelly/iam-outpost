@@ -11,7 +11,7 @@ from moto import mock_aws
 
 from iam_outpost import cli
 from iam_outpost.models import Severity
-from iam_outpost.providers.aws import AWSProvider
+from iam_outpost.providers.aws import AWSProvider, find_risky_trust_statements
 
 MOTO_ACCOUNT_ID = "123456789012"  # moto's default account
 OTHER_ACCOUNT_ID = "210987654321"
@@ -170,6 +170,116 @@ def test_trust_policy_rules(iam):
     assert found["public-aws-star"].severity is Severity.CRITICAL
     assert found["cross-account-root"].severity is Severity.HIGH
     assert found["cross-account-bare-id"].severity is Severity.HIGH
+
+
+OTHER_ROOT = f"arn:aws:iam::{OTHER_ACCOUNT_ID}:root"
+OTHER_ROLE = f"arn:aws:iam::{OTHER_ACCOUNT_ID}:role"
+GITHUB = "token.actions.githubusercontent.com"
+GITHUB_SUB = f"{GITHUB}:sub"
+
+
+def trust_severities(principal, condition):
+    doc = json.loads(trust_doc(principal, condition))
+    return [s["severity"] for s in find_risky_trust_statements(doc, MOTO_ACCOUNT_ID)]
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        # Limited to an organization or to named principals.
+        ({"StringEquals": {"aws:PrincipalOrgID": "o-abc123"}}, []),
+        ({"stringequals": {"AWS:principalorgid": ["o-abc123", "o-def456"]}}, []),
+        ({"ForAnyValue:StringLike": {"aws:PrincipalOrgPaths": "o-abc123/r-ab12/*"}}, []),
+        ({"ArnLike": {"aws:PrincipalArn": f"{OTHER_ROLE}/deploy-*"}}, []),
+        # Limited to an account: this one is fine, another one needs an ExternalId.
+        ({"StringEquals": {"aws:PrincipalAccount": MOTO_ACCOUNT_ID}}, []),
+        ({"StringEquals": {"aws:PrincipalAccount": OTHER_ACCOUNT_ID}}, ["HIGH"]),
+        ({"ArnLike": {"aws:PrincipalArn": f"{OTHER_ROLE}/*"}}, ["HIGH"]),
+        (
+            {
+                "StringEquals": {
+                    "aws:PrincipalAccount": OTHER_ACCOUNT_ID,
+                    "sts:ExternalId": "abc-123",
+                }
+            },
+            [],
+        ),
+        # Conditions that look restrictive but let any account in.
+        ({"StringLike": {"aws:PrincipalOrgID": "o-*"}}, ["CRITICAL"]),
+        ({"StringLike": {"aws:PrincipalOrgID": ["o-abc123", "*"]}}, ["CRITICAL"]),
+        ({"StringNotEquals": {"aws:PrincipalOrgID": "o-abc123"}}, ["CRITICAL"]),
+        ({"StringEqualsIfExists": {"aws:PrincipalOrgID": "o-abc123"}}, ["CRITICAL"]),
+        ({"ForAllValues:StringEquals": {"aws:PrincipalOrgID": "o-abc123"}}, ["CRITICAL"]),
+        ({"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::*:role/deploy"}}, ["CRITICAL"]),
+        ({"StringEquals": {"sts:ExternalId": "abc-123"}}, ["CRITICAL"]),
+        ({"Bool": {"aws:MultiFactorAuthPresent": True}}, ["CRITICAL"]),
+    ],
+)
+def test_public_trust_conditions(condition, expected):
+    assert trust_severities("*", condition) == expected
+    assert trust_severities({"AWS": "*"}, condition) == expected
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ({"StringEquals": {"sts:ExternalId": "abc-123"}}, []),
+        ({"StringLike": {"sts:ExternalId": "customer-*"}}, []),
+        ({"StringEquals": {"aws:PrincipalOrgID": "o-abc123"}}, []),
+        ({"ArnEquals": {"aws:PrincipalArn": f"{OTHER_ROLE}/deploy"}}, []),
+        ({"StringLike": {"sts:ExternalId": "*"}}, ["HIGH"]),
+        ({"StringNotEquals": {"sts:ExternalId": "abc-123"}}, ["HIGH"]),
+        ({"StringEqualsIfExists": {"sts:ExternalId": "abc-123"}}, ["HIGH"]),
+        ({"StringEquals": {"aws:PrincipalAccount": OTHER_ACCOUNT_ID}}, ["HIGH"]),
+    ],
+)
+def test_cross_account_trust_conditions(condition, expected):
+    assert trust_severities({"AWS": OTHER_ROOT}, condition) == expected
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ({"StringEquals": {GITHUB_SUB: "repo:my-org/app:ref:refs/heads/main"}}, []),
+        ({"StringLike": {GITHUB_SUB: "repo:my-org/*"}}, []),
+        ({"StringLike": {f"{GITHUB}:job_workflow_ref": "my-org/ci/*"}}, []),
+        (None, ["CRITICAL"]),
+        ({"StringEquals": {f"{GITHUB}:aud": "sts.amazonaws.com"}}, ["CRITICAL"]),
+        ({"StringLike": {GITHUB_SUB: "repo:*"}}, ["CRITICAL"]),
+        ({"StringLike": {GITHUB_SUB: "repo:my-org*"}}, ["CRITICAL"]),
+        ({"StringLike": {GITHUB_SUB: ["repo:my-org/*", "repo:*/app:*"]}}, ["CRITICAL"]),
+        ({"StringEqualsIfExists": {GITHUB_SUB: "repo:my-org/app:*"}}, ["CRITICAL"]),
+    ],
+)
+def test_github_oidc_trust_conditions(condition, expected):
+    provider = f"arn:aws:iam::{MOTO_ACCOUNT_ID}:oidc-provider/{GITHUB}"
+    assert trust_severities({"Federated": provider}, condition) == expected
+
+
+def test_other_federated_providers():
+    def severities(issuer, condition=None):
+        provider = f"arn:aws:iam::{MOTO_ACCOUNT_ID}:{issuer}"
+        return trust_severities({"Federated": provider}, condition)
+
+    pulumi = "oidc-provider/api.pulumi.com/oidc"  # the issuer has a path, and the claim is aud
+    assert severities(pulumi) == ["CRITICAL"]
+    assert severities(pulumi, {"StringEquals": {"api.pulumi.com/oidc:aud": "my-org"}}) == []
+    assert trust_severities({"Federated": "cognito-identity.amazonaws.com"}, None) == ["CRITICAL"]
+    # Providers that belong to one customer.
+    assert severities("oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/ABC") == []
+    assert severities("saml-provider/okta") == []
+
+
+def test_github_role_without_sub_is_reported(iam):
+    provider = f"arn:aws:iam::{MOTO_ACCOUNT_ID}:oidc-provider/{GITHUB}"
+    iam.create_role(
+        RoleName="github-open", AssumeRolePolicyDocument=trust_doc({"Federated": provider})
+    )
+
+    found = findings_for("AWS-IAM-002", provider_at().run_all_checks())
+
+    assert found["github-open"].severity is Severity.CRITICAL
+    assert f"Any customer of {GITHUB}" in found["github-open"].description
 
 
 # -- AWS-IAM-003: console users without MFA ----------------------------------------------------

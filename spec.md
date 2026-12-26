@@ -126,7 +126,7 @@ Create an executable Bash script (`chmod +x`) that:
 5. Run `pip install -e ".[dev]"`, `ruff check .`, and `pytest -v` to verify everything passes before finishing.
 
 ## 11. v1.1: Trustworthy AWS Results
-v1.1 closes two gaps in v1: a scan could pass after failing to read part of the account, and permissions granted outside customer-managed policies were not audited. Where this section differs from sections 4-9, this section applies.
+v1.1 closes three gaps in v1: a scan could pass after failing to read part of the account, permissions granted outside customer-managed policies were not audited, and trust policy conditions were mostly ignored. Where this section differs from sections 4-9, this section applies.
 
 ### 11.1 Incomplete Scan Reporting (implemented)
 A scan that could not read everything must never look like a clean scan.
@@ -148,6 +148,19 @@ A scan that could not read everything must never look like a clean scan.
 - **`AWS-IAM-005` (CRITICAL) - Administrator Access Attachments:** Flag each user, group or role with the AWS-managed `AdministratorAccess` policy attached, in any AWS partition. A customer-managed policy with the same name does not count.
 - **Failed reads:** If `get_account_authorization_details()` fails, record it for both `AWS-IAM-001` and `AWS-IAM-005`.
 
-### 11.3 Testing
+### 11.3 Condition-Aware Trust Policies (implemented)
+`AWS-IAM-002` evaluates each statement's conditions before flagging it.
+- **Conditions that count:** `StringEquals`, `StringEqualsIgnoreCase`, `StringLike`, `ArnEquals` and `ArnLike`, alone or with `ForAnyValue:`. Negated operators, `...IfExists` and `ForAllValues:` never count, because they also pass when the key is missing. Keys are case-insensitive. If a condition lists several values, every value must be specific enough.
+- **Any principal (`"*"`):**
+  - Not flagged if limited by `aws:PrincipalOrgID`, `aws:PrincipalOrgPaths`, or an `aws:PrincipalArn` with a fixed account and at least part of a name.
+  - If limited only to certain accounts (`aws:PrincipalAccount` or `aws:PrincipalArn`), treat it as trusting those accounts' roots.
+  - Otherwise `CRITICAL`. Network, MFA and `sts:ExternalId` conditions do not lower it, because they do not limit which accounts can call.
+- **Cross-account root (`HIGH`):** Not flagged if limited by `sts:ExternalId` (not only wildcards), or by an organization or principal condition as above.
+- **Shared OIDC providers (`CRITICAL`):** Some providers, such as GitHub Actions, GitLab and Terraform Cloud, use one issuer for all customers. Flag a role that trusts one unless a condition limits the claim that identifies the customer, usually `<provider>:sub`. A wildcard may only come after a complete owner name: `repo:my-org/*` passes, `repo:*` and `repo:my-org*` do not.
+  - Use the provider and claim list from the AWS IAM User Guide, "Identity-provider controls for shared OIDC providers", except IBM Turbonomic, whose issuer URLs change. AWS enforces these claims only when a role is created or updated, so older roles can still be open.
+  - Trust in any other OIDC or SAML provider is not evaluated.
+
+### 11.4 Testing
 - Simulate denied reads offline with `moto`. Cover a denied read for each rule, a listing that fails partway, exit code precedence, and both output formats.
 - For 11.2, cover a violating and a compliant case for each identity type.
+- For 11.3, cover conditions that restrict the caller and look-alikes that do not.
