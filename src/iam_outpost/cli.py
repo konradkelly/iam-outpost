@@ -73,7 +73,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: AWS request failed: {err}", file=sys.stderr)
         return EXIT_ERROR
 
-    report(findings, args.output)
+    report(findings, provider.errors, args.output)
+    if provider.errors:
+        # Takes precedence over --fail-on: an incomplete scan can't show the threshold wasn't met.
+        return EXIT_ERROR
     return EXIT_THRESHOLD_MET if meets_threshold(findings, args.fail_on) else EXIT_OK
 
 

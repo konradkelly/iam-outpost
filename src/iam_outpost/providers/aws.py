@@ -11,7 +11,7 @@ from urllib.parse import unquote
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from iam_outpost.models import Finding, Severity
+from iam_outpost.models import Finding, ScanError, Severity
 from iam_outpost.providers.base import CloudProvider
 
 logger = logging.getLogger(__name__)
@@ -122,6 +122,7 @@ class AWSProvider(CloudProvider):
         *,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        super().__init__()
         self.profile = profile
         self.session = boto3.Session(profile_name=profile)
         self.iam = self.session.client("iam")
@@ -140,15 +141,11 @@ class AWSProvider(CloudProvider):
             self.check_users_without_mfa,
             self.check_access_keys,
         )
+        self.errors = []
         findings: list[Finding] = []
         for check in checks:
             logger.debug("Running %s", check.__name__)
-            try:
-                findings.extend(check())
-            except ClientError as err:
-                # Listing failed (e.g. AccessDenied): the scan would be incomplete, so stop.
-                logger.critical("%s failed: %s", check.__name__, err)
-                raise
+            findings.extend(check())
         return self.sort_findings(findings)
 
     # -- helpers ---------------------------------------------------------------------------
@@ -157,13 +154,50 @@ class AWSProvider(CloudProvider):
         for page in self.iam.get_paginator(operation).paginate(**kwargs):
             yield from page.get(result_key, [])
 
-    def _list_users(self) -> list[dict]:
-        if self._users is None:
-            self._users = list(self._paginate("list_users", "Users"))
-            logger.debug("Found %d IAM users", len(self._users))
-        return self._users
+    def _record_error(
+        self, rule_id: str, err: ClientError | BotoCoreError, resource_id: str | None = None
+    ) -> None:
+        """Note a failed read, so the report says the scan is incomplete."""
+        details = getattr(err, "response", {}).get("Error", {})
+        code = details.get("Code", type(err).__name__)
+        operation = getattr(err, "operation_name", "unknown")
+        if resource_id and code == "NoSuchEntity":
+            # Deleted since it was listed, so there is nothing left to audit.
+            logger.debug("%s: %s no longer exists", operation, resource_id)
+            return
+        logger.error("%s failed for %s: %s", operation, resource_id or "all resources", err)
+        self.errors.append(
+            ScanError(
+                provider=self.provider_name,
+                rule_id=rule_id,
+                operation=operation,
+                resource_id=resource_id,
+                code=code,
+                message=details.get("Message", str(err)),
+            )
+        )
 
-    def _account_id(self) -> str | None:
+    def _list_resources(
+        self, rule_id: str, operation: str, result_key: str, **kwargs: Any
+    ) -> Iterator[dict]:
+        """List what a rule audits. If a page fails, record it and keep the earlier pages."""
+        try:
+            yield from self._paginate(operation, result_key, **kwargs)
+        except ClientError as err:
+            self._record_error(rule_id, err)
+
+    def _list_users(self, rule_id: str) -> list[dict]:
+        if self._users is not None:
+            return self._users
+        errors_before = len(self.errors)
+        users = list(self._list_resources(rule_id, "list_users", "Users"))
+        logger.debug("Found %d IAM users", len(users))
+        if len(self.errors) == errors_before:
+            # Cache complete lists only, so a failure is recorded for every rule it affects.
+            self._users = users
+        return users
+
+    def _account_id(self, rule_id: str) -> str | None:
         try:
             return self.session.client("sts").get_caller_identity()["Account"]
         except (ClientError, BotoCoreError) as err:
@@ -172,6 +206,7 @@ class AWSProvider(CloudProvider):
                 "policy will be treated as cross-account.",
                 err,
             )
+            self._record_error(rule_id, err)
             return None
 
     def _finding(self, **kwargs: Any) -> Finding:
@@ -181,14 +216,16 @@ class AWSProvider(CloudProvider):
 
     def check_customer_managed_policies(self) -> list[Finding]:
         findings = []
-        for policy in self._paginate("list_policies", "Policies", Scope="Local"):
+        for policy in self._list_resources(
+            "AWS-IAM-001", "list_policies", "Policies", Scope="Local"
+        ):
             arn = policy["Arn"]
             try:
                 version = self.iam.get_policy_version(
                     PolicyArn=arn, VersionId=policy["DefaultVersionId"]
                 )
             except ClientError as err:
-                logger.error("Failed reading policy %s: %s", arn, err)
+                self._record_error("AWS-IAM-001", err, arn)
                 continue
 
             risky = find_wildcard_statements(
@@ -219,9 +256,9 @@ class AWSProvider(CloudProvider):
     # -- AWS-IAM-002 -----------------------------------------------------------------------
 
     def check_role_trust_policies(self) -> list[Finding]:
-        own_account_id = self._account_id()
+        own_account_id = self._account_id("AWS-IAM-002")
         findings = []
-        for role in self._paginate("list_roles", "Roles"):
+        for role in self._list_resources("AWS-IAM-002", "list_roles", "Roles"):
             trust_doc = parse_policy_document(role.get("AssumeRolePolicyDocument") or {})
             risky = find_risky_trust_statements(trust_doc, own_account_id)
             if not risky:
@@ -246,20 +283,20 @@ class AWSProvider(CloudProvider):
 
     def check_users_without_mfa(self) -> list[Finding]:
         findings = []
-        for user in self._list_users():
+        for user in self._list_users("AWS-IAM-003"):
             name = user["UserName"]
             try:
                 self.iam.get_login_profile(UserName=name)
             except ClientError as err:
                 if err.response.get("Error", {}).get("Code") == "NoSuchEntity":
                     continue  # No console password: an API-only user.
-                logger.error("Failed reading login profile for %s: %s", name, err)
+                self._record_error("AWS-IAM-003", err, user["Arn"])
                 continue
 
             try:
                 mfa_devices = list(self._paginate("list_mfa_devices", "MFADevices", UserName=name))
             except ClientError as err:
-                logger.error("Failed listing MFA devices for %s: %s", name, err)
+                self._record_error("AWS-IAM-003", err, user["Arn"])
                 continue
             if mfa_devices:
                 continue
@@ -283,12 +320,12 @@ class AWSProvider(CloudProvider):
     def check_access_keys(self) -> list[Finding]:
         now = self._clock()
         findings = []
-        for user in self._list_users():
+        for user in self._list_users("AWS-IAM-004"):
             name = user["UserName"]
             try:
                 keys = list(self._paginate("list_access_keys", "AccessKeyMetadata", UserName=name))
             except ClientError as err:
-                logger.error("Failed listing access keys for %s: %s", name, err)
+                self._record_error("AWS-IAM-004", err, user["Arn"])
                 continue
 
             for key in keys:
@@ -299,19 +336,28 @@ class AWSProvider(CloudProvider):
                 if age_days <= UNUSED_KEY_DAYS:
                     continue
 
+                metadata = {
+                    "user_name": name,
+                    "user_arn": user["Arn"],
+                    "age_days": age_days,
+                    "created": key["CreateDate"].isoformat(),
+                }
                 try:
                     last_used = self.iam.get_access_key_last_used(AccessKeyId=key_id)[
                         "AccessKeyLastUsed"
                     ].get("LastUsedDate")
+                    metadata["last_used"] = last_used.isoformat() if last_used else None
+                    never_used = last_used is None
                 except ClientError as err:
-                    logger.error("Failed reading last use of key %s: %s", key_id, err)
-                    last_used = None
+                    # Unknown is not the same as never used: leave "last_used" out.
+                    self._record_error("AWS-IAM-004", err, key_id)
+                    never_used = False
 
                 if age_days > STALE_KEY_DAYS:
                     severity = Severity.HIGH
                     title = f"Active access key older than {STALE_KEY_DAYS} days"
                     description = f"Key {key_id} for {name} was created {age_days} days ago."
-                elif last_used is None:
+                elif never_used:
                     severity = Severity.MEDIUM
                     title = "Active access key has never been used"
                     description = (
@@ -333,13 +379,7 @@ class AWSProvider(CloudProvider):
                         remediation="Rotate the key, or deactivate and delete it if it is "
                         "no longer needed. Prefer IAM roles or IAM Identity Center over "
                         "long-lived keys.",
-                        metadata={
-                            "user_name": name,
-                            "user_arn": user["Arn"],
-                            "age_days": age_days,
-                            "created": key["CreateDate"].isoformat(),
-                            "last_used": last_used.isoformat() if last_used else None,
-                        },
+                        metadata=metadata,
                     )
                 )
         return findings

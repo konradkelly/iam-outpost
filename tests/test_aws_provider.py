@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 
 import boto3
 import pytest
+from botocore.client import BaseClient
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 from iam_outpost import cli
@@ -216,8 +218,10 @@ def test_cli_json_output_and_fail_on(iam, capsys):
     )
 
     assert cli.main(["--output", "json", "--fail-on", "high"]) == cli.EXIT_THRESHOLD_MET
-    findings = json.loads(capsys.readouterr().out)
-    assert [(f["rule_id"], f["severity"]) for f in findings] == [("AWS-IAM-001", "HIGH")]
+    output = json.loads(capsys.readouterr().out)
+    assert [(f["rule_id"], f["severity"]) for f in output["findings"]] == [("AWS-IAM-001", "HIGH")]
+    assert output["complete"] is True
+    assert output["errors"] == []
 
     assert cli.main(["--output", "json", "--fail-on", "CRITICAL"]) == cli.EXIT_OK
     assert cli.main(["--output", "json"]) == cli.EXIT_OK
@@ -226,3 +230,171 @@ def test_cli_json_output_and_fail_on(iam, capsys):
 def test_cli_azure_reports_not_implemented(capsys):
     assert cli.main(["--provider", "azure"]) == cli.EXIT_ERROR
     assert "v2" in capsys.readouterr().err
+
+
+# -- Incomplete scans --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fail_call(monkeypatch):
+    """Make one IAM or STS operation fail, as it would without permission to call it."""
+
+    def install(operation, code="AccessDenied"):
+        original = BaseClient._make_api_call
+
+        def fake(self, operation_name, kwargs):
+            if operation_name == operation:
+                raise ClientError({"Error": {"Code": code, "Message": "simulated"}}, operation_name)
+            return original(self, operation_name, kwargs)
+
+        monkeypatch.setattr(BaseClient, "_make_api_call", fake)
+
+    return install
+
+
+def scan(provider):
+    findings = provider.run_all_checks()
+    return findings, [(e.rule_id, e.operation, e.resource_id) for e in provider.errors]
+
+
+def create_admin_policy(iam):
+    return iam.create_policy(
+        PolicyName="admin-star",
+        PolicyDocument=policy_doc({"Effect": "Allow", "Action": "*", "Resource": "*"}),
+    )["Policy"]["Arn"]
+
+
+def test_complete_scan_records_no_errors(key_user):
+    provider = provider_at(days_from_now=45)
+    _, errors = scan(provider)
+    assert errors == []
+
+
+def test_unreadable_policy_is_recorded(iam, fail_call):
+    arn = create_admin_policy(iam)
+    fail_call("GetPolicyVersion")
+
+    assert scan(provider_at()) == ([], [("AWS-IAM-001", "GetPolicyVersion", arn)])
+
+
+def test_failed_listing_does_not_stop_other_rules(iam, fail_call):
+    # One violation for a rule that runs before the role rule, and one for a rule that runs after.
+    create_admin_policy(iam)
+    iam.create_user(UserName="console-no-mfa")
+    iam.create_login_profile(UserName="console-no-mfa", Password="Sup3r-secret-pw!")
+    fail_call("ListRoles")
+
+    findings, errors = scan(provider_at())
+
+    assert [f.resource_name for f in findings] == ["admin-star", "console-no-mfa"]
+    assert errors == [("AWS-IAM-002", "ListRoles", None)]
+
+
+def test_failed_user_listing_is_recorded_for_both_user_rules(iam, fail_call):
+    fail_call("ListUsers")
+    _, errors = scan(provider_at())
+    assert errors == [("AWS-IAM-003", "ListUsers", None), ("AWS-IAM-004", "ListUsers", None)]
+
+
+def test_findings_before_a_failed_page_are_kept(iam, monkeypatch):
+    create_admin_policy(iam)
+    original = BaseClient._make_api_call
+
+    def fail_second_page(self, operation_name, kwargs):
+        if operation_name != "ListPolicies":
+            return original(self, operation_name, kwargs)
+        if "Marker" in kwargs:
+            raise ClientError({"Error": {"Code": "Throttling", "Message": "x"}}, operation_name)
+        return original(self, operation_name, kwargs) | {"IsTruncated": True, "Marker": "page-2"}
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", fail_second_page)
+
+    findings, errors = scan(provider_at())
+
+    assert [f.resource_name for f in findings] == ["admin-star"]
+    assert errors == [("AWS-IAM-001", "ListPolicies", None)]
+
+
+@pytest.mark.parametrize("operation", ["GetLoginProfile", "ListMFADevices"])
+def test_unreadable_console_user_is_recorded_not_flagged(iam, fail_call, operation):
+    arn = iam.create_user(UserName="console")["User"]["Arn"]
+    iam.create_login_profile(UserName="console", Password="Sup3r-secret-pw!")
+    fail_call(operation)
+
+    assert scan(provider_at()) == ([], [("AWS-IAM-003", operation, arn)])
+
+
+def test_unreadable_access_key_list_is_recorded(key_user, fail_call):
+    iam, _ = key_user
+    arn = iam.get_user(UserName="key-user")["User"]["Arn"]
+    fail_call("ListAccessKeys")
+
+    assert scan(provider_at(days_from_now=100)) == ([], [("AWS-IAM-004", "ListAccessKeys", arn)])
+
+
+def test_unknown_last_use_is_not_reported_as_never_used(key_user, fail_call):
+    _, key_id = key_user
+    fail_call("GetAccessKeyLastUsed")
+    expected_errors = [("AWS-IAM-004", "GetAccessKeyLastUsed", key_id)]
+
+    assert scan(provider_at(days_from_now=45)) == ([], expected_errors)
+
+    # Past 90 days the key's age alone is a finding, whatever its last use.
+    findings, errors = scan(provider_at(days_from_now=100))
+    assert [f.severity for f in findings] == [Severity.HIGH]
+    assert "last_used" not in findings[0].metadata
+    assert errors == expected_errors
+
+
+def test_unknown_account_id_is_recorded(iam, fail_call):
+    fail_call("GetCallerIdentity")
+    _, errors = scan(provider_at())
+    assert errors == [("AWS-IAM-002", "GetCallerIdentity", None)]
+
+
+def test_resource_deleted_during_scan_is_not_an_error(iam, fail_call):
+    create_admin_policy(iam)
+    fail_call("GetPolicyVersion", code="NoSuchEntity")
+    assert scan(provider_at()) == ([], [])
+
+
+def test_errors_reset_between_runs(iam, fail_call):
+    fail_call("ListRoles")
+    provider = provider_at()
+    provider.run_all_checks()
+    provider.run_all_checks()
+    assert len(provider.errors) == 1
+
+
+def test_cli_incomplete_scan_exits_2_and_reports_errors(iam, fail_call, capsys):
+    create_admin_policy(iam)
+    fail_call("ListRoles")
+
+    # Exit 2 with no threshold, and in preference to 1 when the threshold is met.
+    assert cli.main(["--output", "json"]) == cli.EXIT_ERROR
+    capsys.readouterr()
+    assert cli.main(["--output", "json", "--fail-on", "HIGH"]) == cli.EXIT_ERROR
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["complete"] is False
+    assert [f["resource_name"] for f in output["findings"]] == ["admin-star"]
+    assert output["errors"] == [
+        {
+            "provider": "aws",
+            "rule_id": "AWS-IAM-002",
+            "operation": "ListRoles",
+            "resource_id": None,
+            "code": "AccessDenied",
+            "message": "simulated",
+        }
+    ]
+
+
+def test_cli_table_marks_incomplete_scan(iam, fail_call, capsys):
+    fail_call("ListRoles")
+    assert cli.main([]) == cli.EXIT_ERROR
+
+    out = capsys.readouterr().out
+    assert "Scan incomplete" in out
+    assert "ListRoles" in out
+    assert "No findings." not in out

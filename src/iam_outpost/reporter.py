@@ -8,7 +8,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from iam_outpost.models import Finding, Severity
+from iam_outpost.models import Finding, ScanError, Severity
 
 SEVERITY_STYLES = {
     Severity.CRITICAL: "bold white on red",
@@ -18,16 +18,30 @@ SEVERITY_STYLES = {
 }
 
 
-def render_json(findings: list[Finding]) -> str:
-    return json.dumps([f.to_dict() for f in findings], indent=2, default=str)
+def render_json(findings: list[Finding], errors: list[ScanError]) -> str:
+    document = {
+        "complete": not errors,
+        "findings": [f.to_dict() for f in findings],
+        "errors": [e.to_dict() for e in errors],
+    }
+    return json.dumps(document, indent=2, default=str)
 
 
-def render_table(findings: list[Finding], console: Console | None = None) -> None:
+def render_table(
+    findings: list[Finding], errors: list[ScanError], console: Console | None = None
+) -> None:
     console = console or Console()
-    if not findings:
+    if findings:
+        _print_findings(findings, console)
+    elif errors:
+        console.print("[yellow]No findings in what could be read.[/yellow]")
+    else:
         console.print("[bold green]No findings.[/bold green]")
-        return
+    if errors:
+        _print_errors(errors, console)
 
+
+def _print_findings(findings: list[Finding], console: Console) -> None:
     table = Table(title=f"IAM Outpost findings ({len(findings)})", show_lines=True)
     table.add_column("Severity", no_wrap=True)
     table.add_column("Rule", no_wrap=True)
@@ -56,8 +70,33 @@ def render_table(findings: list[Finding], console: Console | None = None) -> Non
     console.print(summary)
 
 
-def report(findings: list[Finding], output_format: str, console: Console | None = None) -> None:
+def _print_errors(errors: list[ScanError], console: Console) -> None:
+    console.print(
+        f"\n[bold red]Scan incomplete.[/bold red] Failed reads: {len(errors)}. "
+        "Findings may be missing."
+    )
+    table = Table(show_lines=True)
+    table.add_column("Rule", no_wrap=True)
+    table.add_column("Operation")
+    table.add_column("Resource")
+    table.add_column("Error")
+    for e in errors:
+        table.add_row(
+            e.rule_id,
+            e.operation,
+            Text(e.resource_id or "(all)"),
+            Text(f"{e.code}\n", style="bold") + Text(e.message),
+        )
+    console.print(table)
+
+
+def report(
+    findings: list[Finding],
+    errors: list[ScanError],
+    output_format: str,
+    console: Console | None = None,
+) -> None:
     if output_format == "json":
-        sys.stdout.write(render_json(findings) + "\n")
+        sys.stdout.write(render_json(findings, errors) + "\n")
     else:
-        render_table(findings, console)
+        render_table(findings, errors, console)

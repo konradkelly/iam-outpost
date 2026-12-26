@@ -41,3 +41,18 @@ class Finding:
         data = asdict(self)
         data["severity"] = self.severity.value
         return data
+
+
+@dataclass
+class ScanError:
+    """A read that failed during a scan, so the named rule may have missed findings."""
+
+    provider: str
+    rule_id: str  # the rule whose results are affected
+    operation: str  # the API call that failed, e.g., "GetPolicyVersion"
+    resource_id: str | None  # None when listing the resources itself failed
+    code: str  # e.g., "AccessDenied"
+    message: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)

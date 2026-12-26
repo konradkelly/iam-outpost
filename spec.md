@@ -124,3 +124,29 @@ Create an executable Bash script (`chmod +x`) that:
 3. Implement `providers/aws.py` and `cli.py`.
 4. Implement `tests/test_aws_provider.py` and `scripts/run_audit.sh`.
 5. Run `pip install -e ".[dev]"`, `ruff check .`, and `pytest -v` to verify everything passes before finishing.
+
+## 11. v1.1: Trustworthy AWS Results
+v1.1 closes two gaps in v1: a scan could pass after failing to read part of the account, and permissions granted outside customer-managed policies were not audited. Where this section differs from sections 4-9, this section applies.
+
+### 11.1 Incomplete Scan Reporting (implemented)
+A scan that could not read everything must never look like a clean scan.
+- **Model:** `models.py` defines a cloud-agnostic `ScanError` dataclass: `provider`, `rule_id` (the affected rule), `operation`, `resource_id` (`None` when listing the resources failed), `code`, `message`, and `to_dict()`.
+- **Provider interface:** `CloudProvider` has an `errors: list[ScanError]` attribute, reset by each `run_all_checks()`. The signature of `run_all_checks()` is unchanged.
+- **AWS provider:**
+  - Record every `ClientError` from a read in `errors` as well as logging it, then continue with the remaining resources and rules. Keep findings from pages read before a failure.
+  - If listing users fails, record it for both `AWS-IAM-003` and `AWS-IAM-004`.
+  - `NoSuchEntity` for a resource that was already listed means it was deleted during the scan. It is not an error.
+  - Never infer a finding from a failed read. If a key's last use cannot be read, do not report it as never used, and omit `last_used` from the metadata of any other finding for that key.
+- **JSON output:** An object, `{"complete": bool, "findings": [...], "errors": [...]}`. This replaces the v1 top-level array.
+- **Table output:** After the findings, print a "Scan incomplete" notice and a table of the failed reads. Do not print the green "No findings." message for an incomplete scan.
+- **Exit codes:** `0` complete and below the threshold, `1` complete and `--fail-on` met, `2` failed or incomplete. `2` takes precedence over `1` and applies without `--fail-on`.
+
+### 11.2 Full Permission Coverage (planned)
+- **Data source:** Use the `iam.get_account_authorization_details()` paginator to read users, groups, roles, their inline policies and their attached managed policies.
+- **Inline policies:** Apply `AWS-IAM-001` to inline policies on users, groups and roles, with the same severities. Use `resource_type` `IAMInlinePolicy`, a `resource_name` of `<identity>/<policy>`, and the identity's ARN as `resource_id`.
+- **`NotAction`:** `AWS-IAM-001` also flags `Allow` statements that use `NotAction` (`HIGH`), because they grant every action except those listed.
+- **`AWS-IAM-005` (CRITICAL) - Administrator Access Attachments:** Flag each user, group or role with the AWS-managed `AdministratorAccess` policy attached.
+
+### 11.3 Testing
+- Simulate denied reads offline with `moto`. Cover a denied read for each rule, a listing that fails partway, exit code precedence, and both output formats.
+- For 11.2, cover a violating and a compliant case for each identity type.

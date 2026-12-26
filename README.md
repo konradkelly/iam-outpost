@@ -30,7 +30,34 @@ iam_outpost --fail-on HIGH                   # exit 1 if any finding is HIGH or 
 iam_outpost --verbose                        # debug logging to stderr
 ```
 
-Exit codes: `0` no finding at or above `--fail-on`, `1` threshold met, `2` error (for example missing credentials or access denied).
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | The scan completed, with no finding at or above `--fail-on` |
+| `1` | The scan completed, and a finding met the `--fail-on` threshold |
+| `2` | The scan failed or is incomplete, for example because of missing credentials or access denied |
+
+If some reads fail, the scan carries on, reports what it found and lists the failed reads. It then exits `2`, even without `--fail-on`, because findings may be missing.
+
+JSON output is one object:
+
+```json
+{
+  "complete": false,
+  "findings": [],
+  "errors": [
+    {
+      "provider": "aws",
+      "rule_id": "AWS-IAM-001",
+      "operation": "GetPolicyVersion",
+      "resource_id": "arn:aws:iam::123456789012:policy/example",
+      "code": "AccessDenied",
+      "message": "..."
+    }
+  ]
+}
+```
 
 The scan only reads IAM. It needs `iam:List*`, `iam:Get*` and `sts:GetCallerIdentity`; the AWS-managed `SecurityAudit` policy covers these.
 
