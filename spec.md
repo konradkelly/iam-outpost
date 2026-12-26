@@ -141,11 +141,12 @@ A scan that could not read everything must never look like a clean scan.
 - **Table output:** After the findings, print a "Scan incomplete" notice and a table of the failed reads. Do not print the green "No findings." message for an incomplete scan.
 - **Exit codes:** `0` complete and below the threshold, `1` complete and `--fail-on` met, `2` failed or incomplete. `2` takes precedence over `1` and applies without `--fail-on`.
 
-### 11.2 Full Permission Coverage (planned)
+### 11.2 Full Permission Coverage (implemented)
 - **Data source:** Use the `iam.get_account_authorization_details()` paginator to read users, groups, roles, their inline policies and their attached managed policies.
 - **Inline policies:** Apply `AWS-IAM-001` to inline policies on users, groups and roles, with the same severities. Use `resource_type` `IAMInlinePolicy`, a `resource_name` of `<identity>/<policy>`, and the identity's ARN as `resource_id`.
-- **`NotAction`:** `AWS-IAM-001` also flags `Allow` statements that use `NotAction` (`HIGH`), because they grant every action except those listed.
-- **`AWS-IAM-005` (CRITICAL) - Administrator Access Attachments:** Flag each user, group or role with the AWS-managed `AdministratorAccess` policy attached.
+- **`NotAction`:** `AWS-IAM-001` also flags `Allow` statements that use `NotAction` (`HIGH`), because they grant every action except those listed. Ignore `NotAction: "*"`, which grants nothing.
+- **`AWS-IAM-005` (CRITICAL) - Administrator Access Attachments:** Flag each user, group or role with the AWS-managed `AdministratorAccess` policy attached, in any AWS partition. A customer-managed policy with the same name does not count.
+- **Failed reads:** If `get_account_authorization_details()` fails, record it for both `AWS-IAM-001` and `AWS-IAM-005`.
 
 ### 11.3 Testing
 - Simulate denied reads offline with `moto`. Cover a denied read for each rule, a listing that fails partway, exit code precedence, and both output formats.

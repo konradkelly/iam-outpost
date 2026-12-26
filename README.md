@@ -6,10 +6,11 @@ A multi-cloud IAM governance and least-privilege auditing CLI built in Python an
 
 | Rule | Severity | What it flags |
 |---|---|---|
-| `AWS-IAM-001` | CRITICAL / HIGH | Customer-managed policies that allow `*` (CRITICAL) or a whole service, such as `s3:*` (HIGH) |
+| `AWS-IAM-001` | CRITICAL / HIGH | Customer-managed policies, and inline policies on users, groups and roles, that allow `*` (CRITICAL), a whole service such as `s3:*` (HIGH), or everything except a list, using `NotAction` (HIGH) |
 | `AWS-IAM-002` | CRITICAL / HIGH | Role trust policies that any principal can assume (CRITICAL), or that another account's root can assume without `sts:ExternalId` (HIGH) |
 | `AWS-IAM-003` | HIGH | Users with a console password and no MFA device |
 | `AWS-IAM-004` | HIGH / MEDIUM | Active access keys older than 90 days (HIGH), or never used and older than 30 days (MEDIUM) |
+| `AWS-IAM-005` | CRITICAL | Users, groups and roles with the AWS-managed `AdministratorAccess` policy attached |
 
 ## Install
 

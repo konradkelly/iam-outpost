@@ -1,11 +1,11 @@
-"""AWS IAM provider (v1): least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-004."""
+"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-005."""
 
 import json
 import logging
 import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 import boto3
@@ -19,8 +19,26 @@ logger = logging.getLogger(__name__)
 STALE_KEY_DAYS = 90
 UNUSED_KEY_DAYS = 30
 
+POLICY_REMEDIATION = (
+    "Replace wildcard actions and NotAction with the specific actions the workload needs. "
+    "IAM Access Analyzer can generate a policy from CloudTrail activity."
+)
+
 # An account's root principal: "arn:aws:iam::123456789012:root", or the bare account ID.
 _ROOT_PRINCIPAL = re.compile(r"^(?:arn:aws[\w-]*:iam::)?(\d{12})(?::root)?$")
+
+# The AWS-managed policy, in any partition. A customer's own policy has an account ID in its ARN.
+_ADMINISTRATOR_ACCESS = re.compile(r"^arn:aws[\w-]*:iam::aws:policy/AdministratorAccess$")
+
+
+class Identity(NamedTuple):
+    """A user, group or role, with the policies that grant it permissions."""
+
+    kind: str  # "User", "Group" or "Role"
+    name: str
+    arn: str
+    inline_policies: list[dict]
+    attached_policies: list[dict]
 
 
 def normalize_to_list(value: Any) -> list:
@@ -40,7 +58,8 @@ def parse_policy_document(document: str | dict) -> dict:
 
 
 def find_wildcard_statements(policy_doc: dict) -> list[dict]:
-    """Allow statements granting every action ("*") or every action of a service ("s3:*")."""
+    """Allow statements granting every action ("*"), every action of a service ("s3:*"), or
+    every action except those listed (NotAction)."""
     risky = []
     for stmt in normalize_to_list(policy_doc.get("Statement")):
         if stmt.get("Effect") != "Allow":
@@ -48,17 +67,33 @@ def find_wildcard_statements(policy_doc: dict) -> list[dict]:
         actions = normalize_to_list(stmt.get("Action"))
         full = [a for a in actions if a in ("*", "*:*")]
         service = [a for a in actions if a not in full and a.endswith(":*")]
-        if not (full or service):
+        not_actions = normalize_to_list(stmt.get("NotAction"))
+        if "*" in not_actions or "*:*" in not_actions:
+            not_actions = []  # Excludes every action, so it grants nothing.
+        if not (full or service or not_actions):
             continue
         risky.append(
             {
                 "sid": stmt.get("Sid", "NoSid"),
                 "severity": (Severity.CRITICAL if full else Severity.HIGH).value,
                 "wildcard_actions": full + service,
+                "not_actions": not_actions,
                 "resources": normalize_to_list(stmt.get("Resource")),
             }
         )
     return risky
+
+
+def _describe_grants(risky: list[dict]) -> str:
+    grants = []
+    actions = sorted({action for stmt in risky for action in stmt["wildcard_actions"]})
+    if actions:
+        grants.append(f"Allows {', '.join(actions)}")
+    # Keep statements separate: each allows what the others exclude.
+    for stmt in risky:
+        if stmt["not_actions"]:
+            grants.append(f"Allows every action except {', '.join(stmt['not_actions'])}")
+    return "; ".join(grants)
 
 
 def _has_external_id(stmt: dict) -> bool:
@@ -129,6 +164,7 @@ class AWSProvider(CloudProvider):
         # Injectable so tests can age access keys without waiting 90 days.
         self._clock = clock or (lambda: datetime.now(UTC))
         self._users: list[dict] | None = None
+        self._identities: list[Identity] | None = None
 
     @property
     def provider_name(self) -> str:
@@ -137,9 +173,11 @@ class AWSProvider(CloudProvider):
     def run_all_checks(self) -> list[Finding]:
         checks = (
             self.check_customer_managed_policies,
+            self.check_inline_policies,
             self.check_role_trust_policies,
             self.check_users_without_mfa,
             self.check_access_keys,
+            self.check_administrator_access,
         )
         self.errors = []
         findings: list[Finding] = []
@@ -197,6 +235,33 @@ class AWSProvider(CloudProvider):
             self._users = users
         return users
 
+    def _list_identities(self, rule_id: str) -> list[Identity]:
+        """Every user, group and role with its inline and attached policies."""
+        if self._identities is not None:
+            return self._identities
+        identities = []
+        paginator = self.iam.get_paginator("get_account_authorization_details")
+        try:
+            for page in paginator.paginate(Filter=["User", "Group", "Role"]):
+                for kind in ("User", "Group", "Role"):
+                    for detail in page.get(f"{kind}DetailList", []):
+                        identities.append(
+                            Identity(
+                                kind=kind,
+                                name=detail[f"{kind}Name"],
+                                arn=detail["Arn"],
+                                inline_policies=detail.get(f"{kind}PolicyList", []),
+                                attached_policies=detail.get("AttachedManagedPolicies", []),
+                            )
+                        )
+        except ClientError as err:
+            # Not cached, so the failure is also recorded for the other rule that needs this.
+            self._record_error(rule_id, err)
+            return identities
+        logger.debug("Found %d IAM identities", len(identities))
+        self._identities = identities
+        return identities
+
     def _account_id(self, rule_id: str) -> str | None:
         try:
             return self.session.client("sts").get_caller_identity()["Account"]
@@ -233,7 +298,6 @@ class AWSProvider(CloudProvider):
             )
             if not risky:
                 continue
-            actions = sorted({action for stmt in risky for action in stmt["wildcard_actions"]})
             attachments = policy.get("AttachmentCount", 0)
             findings.append(
                 self._finding(
@@ -242,15 +306,40 @@ class AWSProvider(CloudProvider):
                     resource_type="IAMPolicy",
                     resource_name=policy["PolicyName"],
                     resource_id=arn,
-                    title="Customer-managed policy grants wildcard actions",
-                    description=f"Allows {', '.join(actions)}; "
+                    title="Customer-managed policy is over-permissive",
+                    description=f"{_describe_grants(risky)}; "
                     f"attached to {attachments} identities.",
-                    remediation="Replace wildcard actions with the specific actions the "
-                    "workload needs. IAM Access Analyzer can generate a policy from "
-                    "CloudTrail activity.",
+                    remediation=POLICY_REMEDIATION,
                     metadata={"attachment_count": attachments, "statements": risky},
                 )
             )
+        return findings
+
+    def check_inline_policies(self) -> list[Finding]:
+        findings = []
+        for identity in self._list_identities("AWS-IAM-001"):
+            for policy in identity.inline_policies:
+                risky = find_wildcard_statements(parse_policy_document(policy["PolicyDocument"]))
+                if not risky:
+                    continue
+                findings.append(
+                    self._finding(
+                        rule_id="AWS-IAM-001",
+                        severity=_worst(risky),
+                        resource_type="IAMInlinePolicy",
+                        resource_name=f"{identity.name}/{policy['PolicyName']}",
+                        resource_id=identity.arn,
+                        title="Inline policy is over-permissive",
+                        description=f"{_describe_grants(risky)}; "
+                        f"inline on {identity.kind.lower()} {identity.name}.",
+                        remediation=POLICY_REMEDIATION,
+                        metadata={
+                            "identity_type": f"IAM{identity.kind}",
+                            "policy_name": policy["PolicyName"],
+                            "statements": risky,
+                        },
+                    )
+                )
         return findings
 
     # -- AWS-IAM-002 -----------------------------------------------------------------------
@@ -380,6 +469,34 @@ class AWSProvider(CloudProvider):
                         "no longer needed. Prefer IAM roles or IAM Identity Center over "
                         "long-lived keys.",
                         metadata=metadata,
+                    )
+                )
+        return findings
+
+    # -- AWS-IAM-005 -----------------------------------------------------------------------
+
+    def check_administrator_access(self) -> list[Finding]:
+        findings = []
+        for identity in self._list_identities("AWS-IAM-005"):
+            for policy in identity.attached_policies:
+                if not _ADMINISTRATOR_ACCESS.match(policy["PolicyArn"]):
+                    continue
+                subject = f"{identity.kind} {identity.name}"
+                if identity.kind == "Group":
+                    subject = f"Every member of group {identity.name}"
+                findings.append(
+                    self._finding(
+                        rule_id="AWS-IAM-005",
+                        severity=Severity.CRITICAL,
+                        resource_type=f"IAM{identity.kind}",
+                        resource_name=identity.name,
+                        resource_id=identity.arn,
+                        title="AdministratorAccess is attached",
+                        description=f"{subject} has full access to the AWS account.",
+                        remediation="Detach AdministratorAccess and attach a policy limited to "
+                        "the actions needed. Keep administrator access to a few closely "
+                        "monitored roles.",
+                        metadata={"policy_arn": policy["PolicyArn"]},
                     )
                 )
         return findings

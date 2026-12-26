@@ -15,6 +15,7 @@ from iam_outpost.providers.aws import AWSProvider
 
 MOTO_ACCOUNT_ID = "123456789012"  # moto's default account
 OTHER_ACCOUNT_ID = "210987654321"
+ADMINISTRATOR_ACCESS = "arn:aws:iam::aws:policy/AdministratorAccess"
 
 
 @pytest.fixture
@@ -27,7 +28,8 @@ def iam(monkeypatch, tmp_path):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    with mock_aws():
+    # Without this setting moto has no AWS-managed policies, such as AdministratorAccess.
+    with mock_aws(config={"iam": {"load_aws_managed_policies": True}}):
         yield boto3.client("iam")
 
 
@@ -88,7 +90,52 @@ def test_policy_wildcards_flagged_and_compliant_policies_ignored(iam):
 
 def test_aws_managed_policies_are_not_scanned(iam):
     # AdministratorAccess (Action "*") exists in every account but is AWS-managed.
+    iam.get_policy(PolicyArn=ADMINISTRATOR_ACCESS)
     assert findings_for("AWS-IAM-001", provider_at().run_all_checks()) == {}
+
+
+def test_not_action_flagged_unless_it_grants_nothing(iam):
+    statements = {
+        "all-but-iam": {"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"},
+        "deny-outside-list": {"Effect": "Deny", "NotAction": ["s3:GetObject"], "Resource": "*"},
+        "excludes-everything": {"Effect": "Allow", "NotAction": "*", "Resource": "*"},
+    }
+    for name, statement in statements.items():
+        iam.create_policy(PolicyName=name, PolicyDocument=policy_doc(statement))
+
+    found = findings_for("AWS-IAM-001", provider_at().run_all_checks())
+
+    assert set(found) == {"all-but-iam"}
+    assert found["all-but-iam"].severity is Severity.HIGH
+    assert "every action except iam:*" in found["all-but-iam"].description
+
+
+def create_identity(iam, kind, name):
+    """Create a "user", "group" or "role" and return its ARN."""
+    kwargs = {f"{kind.title()}Name": name}
+    if kind == "role":
+        kwargs["AssumeRolePolicyDocument"] = trust_doc({"Service": "ec2.amazonaws.com"})
+    return getattr(iam, f"create_{kind}")(**kwargs)[kind.title()]["Arn"]
+
+
+@pytest.mark.parametrize("kind", ["user", "group", "role"])
+def test_inline_policies(iam, kind):
+    arn = create_identity(iam, kind, "app")
+    actions = {"full": "*", "s3-full": "s3:*", "read-only": "s3:GetObject"}
+    for policy_name, action in actions.items():
+        getattr(iam, f"put_{kind}_policy")(
+            **{f"{kind.title()}Name": "app"},
+            PolicyName=policy_name,
+            PolicyDocument=policy_doc({"Effect": "Allow", "Action": action, "Resource": "*"}),
+        )
+
+    found = findings_for("AWS-IAM-001", provider_at().run_all_checks())
+
+    assert set(found) == {"app/full", "app/s3-full"}
+    assert found["app/full"].severity is Severity.CRITICAL
+    assert found["app/s3-full"].severity is Severity.HIGH
+    assert found["app/full"].resource_type == "IAMInlinePolicy"
+    assert found["app/full"].resource_id == arn
 
 
 # -- AWS-IAM-002: over-permissive role trust policies ------------------------------------------
@@ -190,6 +237,35 @@ def test_inactive_old_key_not_flagged(key_user):
     iam.update_access_key(UserName="key-user", AccessKeyId=key_id, Status="Inactive")
 
     assert findings_for("AWS-IAM-004", provider_at(days_from_now=100).run_all_checks()) == {}
+
+
+# -- AWS-IAM-005: AdministratorAccess attachments ----------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["user", "group", "role"])
+def test_administrator_access_attachments(iam, kind):
+    lookalike = iam.create_policy(
+        PolicyName="AdministratorAccess",
+        PolicyDocument=policy_doc({"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}),
+    )["Policy"]["Arn"]
+    policies = {
+        "admin": ADMINISTRATOR_ACCESS,
+        "reader": "arn:aws:iam::aws:policy/ReadOnlyAccess",
+        "own-policy": lookalike,
+    }
+    arns = {}
+    for name, policy_arn in policies.items():
+        arns[name] = create_identity(iam, kind, name)
+        getattr(iam, f"attach_{kind}_policy")(
+            **{f"{kind.title()}Name": name}, PolicyArn=policy_arn
+        )
+
+    found = findings_for("AWS-IAM-005", provider_at().run_all_checks())
+
+    assert set(found) == {"admin"}
+    assert found["admin"].severity is Severity.CRITICAL
+    assert found["admin"].resource_type == f"IAM{kind.title()}"
+    assert found["admin"].resource_id == arns["admin"]
 
 
 # -- Provider output and CLI -------------------------------------------------------------------
@@ -294,6 +370,20 @@ def test_failed_user_listing_is_recorded_for_both_user_rules(iam, fail_call):
     fail_call("ListUsers")
     _, errors = scan(provider_at())
     assert errors == [("AWS-IAM-003", "ListUsers", None), ("AWS-IAM-004", "ListUsers", None)]
+
+
+def test_failed_identity_listing_is_recorded_for_both_policy_rules(iam, fail_call):
+    create_admin_policy(iam)
+    fail_call("GetAccountAuthorizationDetails")
+
+    findings, errors = scan(provider_at())
+
+    # The customer-managed half of AWS-IAM-001 uses other calls, so it still works.
+    assert [f.resource_name for f in findings] == ["admin-star"]
+    assert errors == [
+        ("AWS-IAM-001", "GetAccountAuthorizationDetails", None),
+        ("AWS-IAM-005", "GetAccountAuthorizationDetails", None),
+    ]
 
 
 def test_findings_before_a_failed_page_are_kept(iam, monkeypatch):
