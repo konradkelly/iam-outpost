@@ -30,6 +30,44 @@ _ROOT_PRINCIPAL = re.compile(r"^(?:arn:aws[\w-]*:iam::)?(\d{12})(?::root)?$")
 # The AWS-managed policy, in any partition. A customer's own policy has an account ID in its ARN.
 _ADMINISTRATOR_ACCESS = re.compile(r"^arn:aws[\w-]*:iam::aws:policy/AdministratorAccess$")
 
+# Condition operators that fail when the key is missing. The first group matches literally.
+_EXACT_OPERATORS = {"stringequals", "stringequalsignorecase"}
+_WILDCARD_OPERATORS = {"stringlike", "arnequals", "arnlike"}
+
+# OIDC providers whose issuer is shared by all their customers, and the claims that tell customers
+# apart (any one is enough). IBM Turbonomic is left out because its issuer URLs keep changing.
+# https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_oidc_secure-by-default.html
+SHARED_OIDC_PROVIDERS = {
+    "agent.buildkite.com": ("sub",),
+    "api.pulumi.com/oidc": ("aud",),
+    "app.terraform.io": ("sub",),
+    "cognito-identity.amazonaws.com": ("aud",),
+    "gitlab.com": ("sub",),
+    "oidc-configuration.audit-log.githubusercontent.com": ("sub",),
+    "oidc.codefresh.io": ("sub",),
+    "oidc.vercel.com": ("aud",),
+    "proidc.upbound.io": ("sub",),
+    "sandboxes.cloud": ("aud",),
+    "scalr.io": ("sub",),
+    "sts.windows.net/33e01921-4d64-4f8c-a055-5bdaffd5e33d": ("sts:rolesessionname",),
+    "studio.datachain.ai/api": ("sub",),
+    "token.actions.githubusercontent.com": ("sub", "job_workflow_ref"),
+    "tokens.cloud.shisho.dev": ("sub",),
+    "vstoken.actions.githubusercontent.com": ("sub",),
+}
+
+# Values with wildcards that still limit a condition to someone in particular.
+_SAFE_EXTERNAL_ID = re.compile(r".*[^*?]")
+_SAFE_ORG_PATH = re.compile(r"o-[a-z0-9]+/")
+# A fixed account and at least part of a name: not "arn:aws:iam::123456789012:role/*".
+_SAFE_PRINCIPAL_ARN = re.compile(r"arn:[^:]*:(?:iam|sts)::\d{12}:[\w-]+/.*[^*?/]")
+# A complete owner before any wildcard: "repo:my-org/*" or "my-org/repo/*", but not "repo:*" or
+# "repo:my-org*", which also matches "my-org-evil".
+_SAFE_OIDC_CLAIM = re.compile(r"[^:/*?]+:[^:/*?]+[:/]|[^:/*?]+/")
+
+_ACCOUNT_ID = re.compile(r"(\d{12})$")
+_ARN_ACCOUNT = re.compile(r"arn:[^:]*:(?:iam|sts)::(\d{12}):")
+
 
 class Identity(NamedTuple):
     """A user, group or role, with the policies that grant it permissions."""
@@ -45,9 +83,7 @@ def normalize_to_list(value: Any) -> list:
     """IAM policy JSON allows Statement, Action, Resource and Principal to be a value or a list."""
     if value is None:
         return []
-    if isinstance(value, (str, dict)):
-        return [value]
-    return list(value)
+    return value if isinstance(value, list) else [value]
 
 
 def parse_policy_document(document: str | dict) -> dict:
@@ -96,51 +132,148 @@ def _describe_grants(risky: list[dict]) -> str:
     return "; ".join(grants)
 
 
-def _has_external_id(stmt: dict) -> bool:
-    conditions = stmt.get("Condition") or {}
+class _Constraint(NamedTuple):
+    """A condition that only passes if `key` is present and matches one of `values`."""
+
+    key: str  # lowercase: condition keys are case-insensitive
+    values: list[str]
+    wildcards: bool  # whether the operator treats * and ? as wildcards
+
+
+def _constraints(stmt: dict) -> list[_Constraint]:
+    """The statement's conditions that can restrict who assumes the role.
+
+    Negated operators, ...IfExists and ForAllValues are left out: they also pass when the key is
+    missing from the request, so they don't keep anyone out.
+    """
+    constraints = []
+    for operator, block in (stmt.get("Condition") or {}).items():
+        name = operator.lower().removeprefix("foranyvalue:")
+        if name not in _EXACT_OPERATORS and name not in _WILDCARD_OPERATORS:
+            continue
+        for key, values in block.items():
+            constraints.append(
+                _Constraint(
+                    key=key.lower(),
+                    values=[str(v) for v in normalize_to_list(values)],
+                    wildcards=name in _WILDCARD_OPERATORS,
+                )
+            )
+    return constraints
+
+
+def _limits(constraints: list[_Constraint], key: str, safe_wildcard: re.Pattern | None) -> bool:
+    """Whether a condition limits `key` to known values.
+
+    A value with wildcards only counts if it matches `safe_wildcard`. Values are alternatives, so
+    one loose value makes the whole condition loose.
+    """
+
+    def is_known(value: str) -> bool:
+        if "*" not in value and "?" not in value:
+            return True
+        return safe_wildcard is not None and safe_wildcard.match(value) is not None
+
     return any(
-        key.lower() == "sts:externalid"
-        for operator_block in conditions.values()
-        for key in operator_block
+        c.key == key and c.values and (not c.wildcards or all(is_known(v) for v in c.values))
+        for c in constraints
     )
 
 
+def _limits_caller(constraints: list[_Constraint]) -> bool:
+    """Whether conditions limit callers to an AWS organization or to specific principals."""
+    return (
+        _limits(constraints, "aws:principalorgid", None)
+        or _limits(constraints, "aws:principalorgpaths", _SAFE_ORG_PATH)
+        or _limits(constraints, "aws:principalarn", _SAFE_PRINCIPAL_ARN)
+    )
+
+
+def _limited_accounts(constraints: list[_Constraint]) -> list[str]:
+    """The account IDs that conditions limit callers to, or [] if any account is allowed."""
+    patterns = {"aws:principalaccount": _ACCOUNT_ID, "aws:principalarn": _ARN_ACCOUNT}
+    for c in constraints:
+        if c.key not in patterns:
+            continue
+        matches = [patterns[c.key].match(v) for v in c.values]
+        if matches and all(matches):
+            return sorted({m.group(1) for m in matches})
+    return []
+
+
+def _open_oidc_provider(federated: str, constraints: list[_Constraint]) -> str | None:
+    """The shared OIDC provider's host if any of its customers could assume the role."""
+    host = federated.split(":oidc-provider/")[-1].lower()
+    claims = SHARED_OIDC_PROVIDERS.get(host)
+    if claims is None:
+        return None
+    for claim in claims:
+        key = claim if claim.startswith("sts:") else f"{host}:{claim}"
+        if _limits(constraints, key, _SAFE_OIDC_CLAIM):
+            return None
+    return host
+
+
 def find_risky_trust_statements(trust_doc: dict, own_account_id: str | None) -> list[dict]:
-    """Trust policy statements letting anyone, or another account without an ExternalId, assume."""
+    """Trust policy statements that let in anyone, any customer of a shared OIDC provider, or
+    another account as a whole, taking the statement's conditions into account."""
     risky = []
+
+    def flag(stmt: dict, severity: Severity, principal: str, reason: str) -> None:
+        risky.append(
+            {
+                "sid": stmt.get("Sid", "NoSid"),
+                "severity": severity.value,
+                "principal": principal,
+                "reason": reason,
+            }
+        )
+
     for stmt in normalize_to_list(trust_doc.get("Statement")):
         if stmt.get("Effect") != "Allow":
             continue
         principal = stmt.get("Principal")
-        aws_principals = (
-            normalize_to_list(principal.get("AWS")) if isinstance(principal, dict) else []
-        )
-        sid = stmt.get("Sid", "NoSid")
+        if not isinstance(principal, dict):
+            principal = {"AWS": principal}
+        aws_principals = normalize_to_list(principal.get("AWS"))
+        constraints = _constraints(stmt)
 
-        if principal == "*" or "*" in aws_principals:
-            risky.append(
-                {
-                    "sid": sid,
-                    "severity": Severity.CRITICAL.value,
-                    "principal": "*",
-                    "reason": "Any AWS principal can assume this role",
-                }
-            )
+        for federated in normalize_to_list(principal.get("Federated")):
+            host = _open_oidc_provider(federated, constraints)
+            if host:
+                claims = " or ".join(SHARED_OIDC_PROVIDERS[host])
+                flag(
+                    stmt,
+                    Severity.CRITICAL,
+                    federated,
+                    f"Any customer of {host} can assume this role, because no condition limits "
+                    f"{claims} to your organization",
+                )
+
+        if _limits_caller(constraints):
             continue
 
-        if _has_external_id(stmt):
+        if "*" in aws_principals:
+            # "*" limited to certain accounts is the same as trusting those accounts' roots.
+            aws_principals = _limited_accounts(constraints)
+            if not aws_principals:
+                reason = "Any AWS principal can assume this role"
+                if stmt.get("Condition"):
+                    reason += "; its conditions do not limit which accounts can"
+                flag(stmt, Severity.CRITICAL, "*", reason)
+                continue
+
+        if _limits(constraints, "sts:externalid", _SAFE_EXTERNAL_ID):
             continue
         for p in aws_principals:
             match = _ROOT_PRINCIPAL.match(p)
             if match and match.group(1) != own_account_id:
-                risky.append(
-                    {
-                        "sid": sid,
-                        "severity": Severity.HIGH.value,
-                        "principal": p,
-                        "reason": f"Account {match.group(1)} can assume this role "
-                        "without an sts:ExternalId condition",
-                    }
+                flag(
+                    stmt,
+                    Severity.HIGH,
+                    p,
+                    f"Account {match.group(1)} can assume this role "
+                    "without an sts:ExternalId condition",
                 )
     return risky
 
@@ -362,7 +495,9 @@ class AWSProvider(CloudProvider):
                     title="Role trust policy is over-permissive",
                     description=". ".join(s["reason"] for s in risky) + ".",
                     remediation="Restrict the trust policy to specific principal ARNs. For "
-                    "third-party access, require an sts:ExternalId condition.",
+                    "third-party access, require an sts:ExternalId condition. For a shared OIDC "
+                    "provider such as GitHub Actions, require a condition that names your "
+                    "organization, such as a sub claim of repo:my-org/my-repo:*.",
                     metadata={"statements": risky},
                 )
             )
