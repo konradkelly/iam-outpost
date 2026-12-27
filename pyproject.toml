@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,9 +8,9 @@ version = "0.1.0"
 description = "Multi-cloud IAM governance and least-privilege auditing CLI built in Python and Bash."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 authors = [
-    { name = "Your Name" }
+    { name = "Konrad Kelly" }
 ]
 keywords = ["aws", "azure", "iam", "security", "sre", "devops", "cli", "governance"]
 dependencies = [

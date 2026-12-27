@@ -80,3 +80,9 @@ pytest -v
 Tests use [moto](https://github.com/getmoto/moto) and make no calls to real AWS.
 
 GitHub Actions runs both commands on every push and pull request, on Python 3.11 and 3.13.
+
+## License
+
+Released under the [MIT License](https://opensource.org/license/mit). Copyright (c) 2026 Konrad Kelly.
+
+This project was built for educational purposes and is provided as is, without warranty.
