@@ -28,6 +28,7 @@ pip install -e ".[dev]"
 iam_outpost                                  # default AWS credentials, table output
 iam_outpost --profile prod --output json
 iam_outpost --fail-on HIGH                   # exit 1 if any finding is HIGH or CRITICAL
+iam_outpost --suppressions accepted.toml     # leave accepted findings out of --fail-on
 iam_outpost --verbose                        # debug logging to stderr
 ```
 
@@ -47,6 +48,7 @@ JSON output is one object:
 {
   "complete": false,
   "findings": [],
+  "suppressed": [],
   "errors": [
     {
       "provider": "aws",
@@ -61,6 +63,26 @@ JSON output is one object:
 ```
 
 The scan only reads IAM. It needs `iam:List*`, `iam:Get*` and `sts:GetCallerIdentity`; the AWS-managed `SecurityAudit` policy covers these.
+
+### Suppressing accepted findings
+
+To accept a finding, such as an intentional admin role, add it to a TOML file and pass the file with `--suppressions`:
+
+```toml
+[[suppress]]
+rule_id = "AWS-IAM-005"
+resource_id = "arn:aws:iam::123456789012:role/BreakGlassAdmin"
+resource_name = "BreakGlassAdmin"
+severity = "CRITICAL"
+reason = "Emergency access role, reviewed by the security team"
+expires = 2027-06-30
+```
+
+Copy `rule_id`, `resource_id`, `resource_name` and `severity` from the JSON output. All six fields are required, and each entry matches one exact finding.
+
+Suppressed findings are still reported, in their own section with the reason, but they don't count for `--fail-on`. An entry applies through its `expires` date (UTC), and then the finding counts again. It also counts again if it becomes more severe than the `severity` you accepted. You get a warning in both cases, and about entries that no longer match anything. A mistake in the file is an error (exit code `2`).
+
+A change that keeps the same severity is not noticed. For example, a policy accepted for `s3:*` stays suppressed if it changes to `iam:*`, since both are HIGH. Keep expiry dates short.
 
 ### Full audit script
 

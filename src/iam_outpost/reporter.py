@@ -9,6 +9,7 @@ from rich.table import Table
 from rich.text import Text
 
 from iam_outpost.models import Finding, ScanError, Severity
+from iam_outpost.suppressions import SuppressedFinding
 
 SEVERITY_STYLES = {
     Severity.CRITICAL: "bold white on red",
@@ -18,25 +19,35 @@ SEVERITY_STYLES = {
 }
 
 
-def render_json(findings: list[Finding], errors: list[ScanError]) -> str:
+def render_json(
+    findings: list[Finding], suppressed: list[SuppressedFinding], errors: list[ScanError]
+) -> str:
     document = {
         "complete": not errors,
         "findings": [f.to_dict() for f in findings],
+        "suppressed": [s.to_dict() for s in suppressed],
         "errors": [e.to_dict() for e in errors],
     }
     return json.dumps(document, indent=2, default=str)
 
 
 def render_table(
-    findings: list[Finding], errors: list[ScanError], console: Console | None = None
+    findings: list[Finding],
+    suppressed: list[SuppressedFinding],
+    errors: list[ScanError],
+    console: Console | None = None,
 ) -> None:
     console = console or Console()
     if findings:
         _print_findings(findings, console)
     elif errors:
         console.print("[yellow]No findings in what could be read.[/yellow]")
+    elif suppressed:
+        console.print("[bold green]No findings, apart from suppressed ones.[/bold green]")
     else:
         console.print("[bold green]No findings.[/bold green]")
+    if suppressed:
+        _print_suppressed(suppressed, console)
     if errors:
         _print_errors(errors, console)
 
@@ -70,6 +81,24 @@ def _print_findings(findings: list[Finding], console: Console) -> None:
     console.print(summary)
 
 
+def _print_suppressed(suppressed: list[SuppressedFinding], console: Console) -> None:
+    table = Table(title=f"\nSuppressed findings ({len(suppressed)})", show_lines=True)
+    table.add_column("Severity", no_wrap=True)
+    table.add_column("Rule", no_wrap=True)
+    table.add_column("Resource")
+    table.add_column("Reason")
+    table.add_column("Expires", no_wrap=True)
+    for s in suppressed:
+        table.add_row(
+            s.finding.severity.value,
+            s.finding.rule_id,
+            Text(f"{s.finding.resource_type}\n{s.finding.resource_name}"),
+            Text(s.suppression.reason),
+            s.suppression.expires.isoformat(),
+        )
+    console.print(table)
+
+
 def _print_errors(errors: list[ScanError], console: Console) -> None:
     console.print(
         f"\n[bold red]Scan incomplete.[/bold red] Failed reads: {len(errors)}. "
@@ -92,11 +121,12 @@ def _print_errors(errors: list[ScanError], console: Console) -> None:
 
 def report(
     findings: list[Finding],
+    suppressed: list[SuppressedFinding],
     errors: list[ScanError],
     output_format: str,
     console: Console | None = None,
 ) -> None:
     if output_format == "json":
-        sys.stdout.write(render_json(findings, errors) + "\n")
+        sys.stdout.write(render_json(findings, suppressed, errors) + "\n")
     else:
-        render_table(findings, errors, console)
+        render_table(findings, suppressed, errors, console)

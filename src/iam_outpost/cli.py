@@ -4,6 +4,7 @@ import argparse
 import logging
 import sys
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -12,6 +13,12 @@ from iam_outpost.providers.aws import AWSProvider
 from iam_outpost.providers.azure import AzureProvider
 from iam_outpost.providers.base import CloudProvider
 from iam_outpost.reporter import report
+from iam_outpost.suppressions import (
+    SuppressionError,
+    apply_suppressions,
+    load_suppressions,
+    warn_unused,
+)
 
 EXIT_OK = 0
 EXIT_THRESHOLD_MET = 1
@@ -40,6 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit 1 if any finding is at or above this severity "
         "(CRITICAL, HIGH, MEDIUM, LOW)",
     )
+    parser.add_argument(
+        "--suppressions",
+        metavar="FILE",
+        help="TOML file of accepted findings, which are reported but don't count for --fail-on",
+    )
     parser.add_argument("--verbose", action="store_true", help="enable DEBUG logging")
     return parser
 
@@ -64,20 +76,27 @@ def main(argv: list[str] | None = None) -> int:
         logging.getLogger("iam_outpost").setLevel(logging.DEBUG)
 
     try:
+        # Before the scan, so a mistake in the file shows up immediately.
+        suppressions = load_suppressions(args.suppressions) if args.suppressions else []
         provider = PROVIDERS[args.provider](args)
         findings = provider.run_all_checks()
-    except NotImplementedError as err:
+    except (NotImplementedError, SuppressionError) as err:
         print(f"error: {err}", file=sys.stderr)
         return EXIT_ERROR
     except (ClientError, BotoCoreError) as err:
         print(f"error: AWS request failed: {err}", file=sys.stderr)
         return EXIT_ERROR
 
-    report(findings, provider.errors, args.output)
+    if not provider.errors:
+        # After an incomplete scan, an unused entry may only mean its resource wasn't read.
+        warn_unused(suppressions, findings)
+    active, suppressed = apply_suppressions(findings, suppressions, datetime.now(UTC).date())
+
+    report(active, suppressed, provider.errors, args.output)
     if provider.errors:
         # Takes precedence over --fail-on: an incomplete scan can't show the threshold wasn't met.
         return EXIT_ERROR
-    return EXIT_THRESHOLD_MET if meets_threshold(findings, args.fail_on) else EXIT_OK
+    return EXIT_THRESHOLD_MET if meets_threshold(active, args.fail_on) else EXIT_OK
 
 
 if __name__ == "__main__":

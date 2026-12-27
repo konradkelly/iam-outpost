@@ -165,3 +165,15 @@ A scan that could not read everything must never look like a clean scan.
 - For 11.2, cover a violating and a compliant case for each identity type.
 - For 11.3, cover conditions that restrict the caller and look-alikes that do not.
 - `.github/workflows/ci.yml` runs `ruff check .` and `pytest -v` on every push and pull request. It needs no AWS credentials.
+
+## 12. v1.2: Suppressions (implemented)
+Lets a team accept known findings so `--fail-on` stays usable, without hiding them. Implemented in `src/iam_outpost/suppressions.py`, which is cloud-agnostic, and tested in `tests/test_suppressions.py`.
+- **CLI:** `--suppressions FILE`. There is no default file, so a scan never applies suppressions it was not asked to.
+- **File format:** TOML with `[[suppress]]` entries. Every entry needs `rule_id`, `resource_id`, `resource_name`, `severity`, `reason` and `expires` (a TOML date).
+- **Matching:** Exact on `rule_id`, `resource_id` and `resource_name`, with no wildcards. Both resource fields are needed because all inline policies on an identity share its ARN as their `resource_id`.
+- **Severity:** `severity` is the highest severity accepted. If the finding becomes more severe, it counts again, and a warning is logged. A less severe finding stays suppressed.
+- **Expiry:** An entry applies through its `expires` date in UTC. After that the finding counts again, and a warning is logged.
+- **Invalid files:** A missing or malformed file, a missing or unknown field, an empty value or a wrong type is an error, reported before the scan starts, with exit code `2`.
+- **Reporting:** Suppressed findings are left out of `findings` and `--fail-on`. JSON lists them under `suppressed`, each with a `suppression` object holding `reason` and `expires`. The table output shows them in a separate table.
+- **Unused entries:** After a complete scan, log a warning for each entry that matches no finding.
+- **Incomplete scans:** Suppressions never hide failed reads, and the exit code is still `2`.
