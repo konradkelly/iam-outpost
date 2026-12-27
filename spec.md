@@ -164,3 +164,4 @@ A scan that could not read everything must never look like a clean scan.
 - Simulate denied reads offline with `moto`. Cover a denied read for each rule, a listing that fails partway, exit code precedence, and both output formats.
 - For 11.2, cover a violating and a compliant case for each identity type.
 - For 11.3, cover conditions that restrict the caller and look-alikes that do not.
+- `.github/workflows/ci.yml` runs `ruff check .` and `pytest -v` on every push and pull request. It needs no AWS credentials.

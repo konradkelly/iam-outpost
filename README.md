@@ -78,3 +78,5 @@ pytest -v
 ```
 
 Tests use [moto](https://github.com/getmoto/moto) and make no calls to real AWS.
+
+GitHub Actions runs both commands on every push and pull request, on Python 3.11 and 3.13.
