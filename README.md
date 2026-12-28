@@ -6,11 +6,12 @@ A multi-cloud IAM governance and least-privilege auditing CLI built in Python an
 
 | Rule | Severity | What it flags |
 |---|---|---|
-| `AWS-IAM-001` | CRITICAL / HIGH | Customer-managed policies, and inline policies on users, groups and roles, that allow `*` (CRITICAL), a whole service such as `s3:*` (HIGH), or everything except a list, using `NotAction` (HIGH) |
+| `AWS-IAM-001` | CRITICAL / HIGH | Customer-managed policies, and inline policies on users, groups and roles, that allow `*` or `iam:*` (CRITICAL), another whole service such as `s3:*` (HIGH), or everything except a list, using `NotAction` (HIGH, or CRITICAL if `iam:*` isn't on the list) |
 | `AWS-IAM-002` | CRITICAL / HIGH | Role trust policies that any AWS principal, or any customer of a shared OIDC provider such as GitHub Actions, can assume (CRITICAL), or that another account's root can assume without `sts:ExternalId` (HIGH). Conditions that limit the caller, such as `aws:PrincipalOrgID`, are taken into account |
 | `AWS-IAM-003` | HIGH | Users with a console password and no MFA device |
 | `AWS-IAM-004` | HIGH / MEDIUM | Active access keys older than 90 days (HIGH), or never used and older than 30 days (MEDIUM) |
 | `AWS-IAM-005` | CRITICAL | Users, groups and roles with the AWS-managed `AdministratorAccess` policy attached |
+| `AWS-IAM-006` | CRITICAL | Users, groups and roles with the AWS-managed `IAMFullAccess` policy attached, which lets them grant themselves any permission |
 
 ## Install
 
@@ -82,7 +83,7 @@ Copy `rule_id`, `resource_id`, `resource_name` and `severity` from the JSON outp
 
 Suppressed findings are still reported, in their own section with the reason, but they don't count for `--fail-on`. An entry applies through its `expires` date (UTC), and then the finding counts again. It also counts again if it becomes more severe than the `severity` you accepted. You get a warning in both cases, and about entries that no longer match anything. A mistake in the file is an error (exit code `2`).
 
-A change that keeps the same severity is not noticed. For example, a policy accepted for `s3:*` stays suppressed if it changes to `iam:*`, since both are HIGH. Keep expiry dates short.
+A change that keeps the same severity is not noticed. For example, a policy accepted for `s3:*` stays suppressed if it changes to `ec2:*`, since both are HIGH. Keep expiry dates short.
 
 ### Full audit script
 

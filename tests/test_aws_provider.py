@@ -11,11 +11,16 @@ from moto import mock_aws
 
 from iam_outpost import cli
 from iam_outpost.models import Severity
-from iam_outpost.providers.aws import AWSProvider, find_risky_trust_statements
+from iam_outpost.providers.aws import (
+    AWSProvider,
+    find_risky_trust_statements,
+    find_wildcard_statements,
+)
 
 MOTO_ACCOUNT_ID = "123456789012"  # moto's default account
 OTHER_ACCOUNT_ID = "210987654321"
 ADMINISTRATOR_ACCESS = "arn:aws:iam::aws:policy/AdministratorAccess"
+IAM_FULL_ACCESS = "arn:aws:iam::aws:policy/IAMFullAccess"
 
 
 @pytest.fixture
@@ -108,6 +113,33 @@ def test_not_action_flagged_unless_it_grants_nothing(iam):
     assert set(found) == {"all-but-iam"}
     assert found["all-but-iam"].severity is Severity.HIGH
     assert "every action except iam:*" in found["all-but-iam"].description
+
+
+@pytest.mark.parametrize(
+    ("grant", "expected"),
+    [
+        ({"Action": "iam:*"}, ["CRITICAL"]),
+        ({"Action": ["s3:GetObject", "IAM:*"]}, ["CRITICAL"]),
+        ({"Action": "s3:*"}, ["HIGH"]),
+        ({"Action": "iam:GetUser"}, []),
+        ({"NotAction": "s3:*"}, ["CRITICAL"]),
+        ({"NotAction": ["iam:CreateUser", "s3:*"]}, ["CRITICAL"]),
+        ({"NotAction": ["IAM:*", "organizations:*"]}, ["HIGH"]),
+    ],
+)
+def test_full_iam_control_is_critical(grant, expected):
+    doc = {"Statement": {"Effect": "Allow", "Resource": "*", **grant}}
+    assert [s["severity"] for s in find_wildcard_statements(doc)] == expected
+
+
+def test_full_iam_control_is_explained(iam):
+    iam.create_policy(
+        PolicyName="iam-full",
+        PolicyDocument=policy_doc({"Effect": "Allow", "Action": "iam:*", "Resource": "*"}),
+    )
+    found = findings_for("AWS-IAM-001", provider_at().run_all_checks())
+    assert found["iam-full"].severity is Severity.CRITICAL
+    assert "enough to become an administrator" in found["iam-full"].description
 
 
 def create_identity(iam, kind, name):
@@ -349,17 +381,25 @@ def test_inactive_old_key_not_flagged(key_user):
     assert findings_for("AWS-IAM-004", provider_at(days_from_now=100).run_all_checks()) == {}
 
 
-# -- AWS-IAM-005: AdministratorAccess attachments ----------------------------------------------
+# -- AWS-IAM-005 and 006: AdministratorAccess and IAMFullAccess attachments --------------------
 
 
 @pytest.mark.parametrize("kind", ["user", "group", "role"])
-def test_administrator_access_attachments(iam, kind):
+@pytest.mark.parametrize(
+    ("rule_id", "managed_policy", "other_policy"),
+    [
+        ("AWS-IAM-005", ADMINISTRATOR_ACCESS, IAM_FULL_ACCESS),
+        ("AWS-IAM-006", IAM_FULL_ACCESS, ADMINISTRATOR_ACCESS),
+    ],
+)
+def test_administrator_attachments(iam, kind, rule_id, managed_policy, other_policy):
     lookalike = iam.create_policy(
-        PolicyName="AdministratorAccess",
+        PolicyName=managed_policy.split("/")[-1],
         PolicyDocument=policy_doc({"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}),
     )["Policy"]["Arn"]
     policies = {
-        "admin": ADMINISTRATOR_ACCESS,
+        "admin": managed_policy,
+        "other-rule": other_policy,
         "reader": "arn:aws:iam::aws:policy/ReadOnlyAccess",
         "own-policy": lookalike,
     }
@@ -370,7 +410,7 @@ def test_administrator_access_attachments(iam, kind):
             **{f"{kind.title()}Name": name}, PolicyArn=policy_arn
         )
 
-    found = findings_for("AWS-IAM-005", provider_at().run_all_checks())
+    found = findings_for(rule_id, provider_at().run_all_checks())
 
     assert set(found) == {"admin"}
     assert found["admin"].severity is Severity.CRITICAL
@@ -482,7 +522,7 @@ def test_failed_user_listing_is_recorded_for_both_user_rules(iam, fail_call):
     assert errors == [("AWS-IAM-003", "ListUsers", None), ("AWS-IAM-004", "ListUsers", None)]
 
 
-def test_failed_identity_listing_is_recorded_for_both_policy_rules(iam, fail_call):
+def test_failed_identity_listing_is_recorded_for_every_policy_rule(iam, fail_call):
     create_admin_policy(iam)
     fail_call("GetAccountAuthorizationDetails")
 
@@ -493,6 +533,7 @@ def test_failed_identity_listing_is_recorded_for_both_policy_rules(iam, fail_cal
     assert errors == [
         ("AWS-IAM-001", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-005", "GetAccountAuthorizationDetails", None),
+        ("AWS-IAM-006", "GetAccountAuthorizationDetails", None),
     ]
 
 

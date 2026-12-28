@@ -177,3 +177,9 @@ Lets a team accept known findings so `--fail-on` stays usable, without hiding th
 - **Reporting:** Suppressed findings are left out of `findings` and `--fail-on`. JSON lists them under `suppressed`, each with a `suppression` object holding `reason` and `expires`. The table output shows them in a separate table.
 - **Unused entries:** After a complete scan, log a warning for each entry that matches no finding.
 - **Incomplete scans:** Suppressions never hide failed reads, and the exit code is still `2`.
+
+## 13. v1.3: IAM Administration Is Administrator Access (implemented)
+Anyone with full control of IAM can grant themselves any permission, so it is rated like `*`. Where this section differs from sections 6 and 11.2, this section applies.
+- **`AWS-IAM-001`:** `iam:*` is `CRITICAL`, whatever its `Resource`. Other service-wide wildcards stay `HIGH`. `Allow` with `NotAction` is `CRITICAL` unless the list includes `iam:*`, and otherwise `HIGH`. Action names are case-insensitive.
+- **`AWS-IAM-006` (CRITICAL) - IAM Full Access Attachments:** Flag each user, group or role with the AWS-managed `IAMFullAccess` policy attached, in any AWS partition. It is separate from `AWS-IAM-005` so that suppressing one does not suppress the other.
+- **Failed reads:** If `get_account_authorization_details()` fails, record it for `AWS-IAM-006` too.

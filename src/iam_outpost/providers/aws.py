@@ -1,4 +1,4 @@
-"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-005."""
+"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-006."""
 
 import json
 import logging
@@ -26,9 +26,6 @@ POLICY_REMEDIATION = (
 
 # An account's root principal: "arn:aws:iam::123456789012:root", or the bare account ID.
 _ROOT_PRINCIPAL = re.compile(r"^(?:arn:aws[\w-]*:iam::)?(\d{12})(?::root)?$")
-
-# The AWS-managed policy, in any partition. A customer's own policy has an account ID in its ARN.
-_ADMINISTRATOR_ACCESS = re.compile(r"^arn:aws[\w-]*:iam::aws:policy/AdministratorAccess$")
 
 # Condition operators that fail when the key is missing. The first group matches literally.
 _EXACT_OPERATORS = {"stringequals", "stringequalsignorecase"}
@@ -93,6 +90,10 @@ def parse_policy_document(document: str | dict) -> dict:
     return document
 
 
+def _has_iam_wildcard(actions: list[str]) -> bool:
+    return any(action.lower() == "iam:*" for action in actions)
+
+
 def find_wildcard_statements(policy_doc: dict) -> list[dict]:
     """Allow statements granting every action ("*"), every action of a service ("s3:*"), or
     every action except those listed (NotAction)."""
@@ -106,14 +107,19 @@ def find_wildcard_statements(policy_doc: dict) -> list[dict]:
         not_actions = normalize_to_list(statement.get("NotAction"))
         if "*" in not_actions or "*:*" in not_actions:
             not_actions = []  # Excludes every action, so it grants nothing.
+        # Full control of IAM is as good as "*": its holder can grant themselves anything.
+        full_iam = _has_iam_wildcard(service) or (
+            bool(not_actions) and not _has_iam_wildcard(not_actions)
+        )
         if not (full or service or not_actions):
             continue
         risky.append(
             {
                 "sid": statement.get("Sid", "NoSid"),
-                "severity": (Severity.CRITICAL if full else Severity.HIGH).value,
+                "severity": (Severity.CRITICAL if full or full_iam else Severity.HIGH).value,
                 "wildcard_actions": full + service,
                 "not_actions": not_actions,
+                "full_iam": full_iam,
                 "resources": normalize_to_list(statement.get("Resource")),
             }
         )
@@ -129,6 +135,8 @@ def _describe_grants(risky: list[dict]) -> str:
     for statement in risky:
         if statement["not_actions"]:
             grants.append(f"Allows every action except {', '.join(statement['not_actions'])}")
+    if any(statement["full_iam"] for statement in risky):
+        grants.append("Full control of IAM is enough to become an administrator")
     return "; ".join(grants)
 
 
@@ -311,6 +319,7 @@ class AWSProvider(CloudProvider):
             self.check_users_without_mfa,
             self.check_access_keys,
             self.check_administrator_access,
+            self.check_iam_full_access,
         )
         self.errors = []
         findings: list[Finding] = []
@@ -388,7 +397,7 @@ class AWSProvider(CloudProvider):
                             )
                         )
         except ClientError as err:
-            # Not cached, so the failure is also recorded for the other rule that needs this.
+            # Not cached, so the failure is also recorded for the other rules that need this.
             self._record_error(rule_id, err)
             return identities
         logger.debug("Found %d IAM identities", len(identities))
@@ -608,29 +617,51 @@ class AWSProvider(CloudProvider):
                 )
         return findings
 
-    # -- AWS-IAM-005 -----------------------------------------------------------------------
+    # -- AWS-IAM-005 and AWS-IAM-006 -------------------------------------------------------
 
     def check_administrator_access(self) -> list[Finding]:
+        return self._find_attachments(
+            rule_id="AWS-IAM-005",
+            policy_name="AdministratorAccess",
+            effect="has full access to the AWS account",
+            remediation="Detach AdministratorAccess and attach a policy limited to the actions "
+            "needed. Keep administrator access to a few closely monitored roles.",
+        )
+
+    def check_iam_full_access(self) -> list[Finding]:
+        # A separate rule, so accepting this doesn't also accept AdministratorAccess.
+        return self._find_attachments(
+            rule_id="AWS-IAM-006",
+            policy_name="IAMFullAccess",
+            effect="has full control of IAM, which is enough to become an administrator",
+            remediation="Detach IAMFullAccess and attach a policy limited to the IAM actions "
+            "needed. Use a permissions boundary for anyone who must create roles or policies.",
+        )
+
+    def _find_attachments(
+        self, *, rule_id: str, policy_name: str, effect: str, remediation: str
+    ) -> list[Finding]:
+        """Users, groups and roles with the given AWS-managed policy attached."""
+        # Any partition. A customer's own policy has an account ID in its ARN instead of "aws".
+        policy_arn = re.compile(rf"arn:aws[\w-]*:iam::aws:policy/{policy_name}")
         findings = []
-        for identity in self._list_identities("AWS-IAM-005"):
+        for identity in self._list_identities(rule_id):
             for policy in identity.attached_policies:
-                if not _ADMINISTRATOR_ACCESS.match(policy["PolicyArn"]):
+                if not policy_arn.fullmatch(policy["PolicyArn"]):
                     continue
                 subject = f"{identity.kind} {identity.name}"
                 if identity.kind == "Group":
                     subject = f"Every member of group {identity.name}"
                 findings.append(
                     self._finding(
-                        rule_id="AWS-IAM-005",
+                        rule_id=rule_id,
                         severity=Severity.CRITICAL,
                         resource_type=f"IAM{identity.kind}",
                         resource_name=identity.name,
                         resource_id=identity.arn,
-                        title="AdministratorAccess is attached",
-                        description=f"{subject} has full access to the AWS account.",
-                        remediation="Detach AdministratorAccess and attach a policy limited to "
-                        "the actions needed. Keep administrator access to a few closely "
-                        "monitored roles.",
+                        title=f"{policy_name} is attached",
+                        description=f"{subject} {effect}.",
+                        remediation=remediation,
                         metadata={"policy_arn": policy["PolicyArn"]},
                     )
                 )
