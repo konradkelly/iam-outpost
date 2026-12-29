@@ -2,6 +2,10 @@
 
 A multi-cloud IAM governance and least-privilege auditing CLI built in Python and Bash. v1 audits AWS IAM; Azure RBAC / Entra ID is planned for v2.
 
+![Example scan of a made-up account: a table with one critical, two high and one medium finding, each with its remediation, followed by one suppressed finding](docs/example-output.svg)
+
+*Example output from a made-up AWS account.*
+
 ## Checks (AWS)
 
 | Rule | Severity | What it flags |
@@ -124,6 +128,8 @@ pytest -v
 Tests use [moto](https://github.com/getmoto/moto) and make no calls to real AWS.
 
 GitHub Actions runs both commands on every push and pull request, on Python 3.11 and 3.13.
+
+If the table output changes, run `python scripts/example_output.py` to update the example image at the top of this page.
 
 ## License
 
