@@ -57,9 +57,9 @@ def _print_findings(findings: list[Finding], console: Console) -> None:
     table = Table(title=f"IAM Outpost findings ({len(findings)})", show_lines=True)
     table.add_column("Severity", no_wrap=True)
     table.add_column("Rule", no_wrap=True)
-    table.add_column("Resource")
-    table.add_column("Finding")
-    table.add_column("Remediation")
+    table.add_column("Resource", overflow="fold")
+    table.add_column("Finding", overflow="fold")
+    table.add_column("Remediation", overflow="fold")
 
     for f in findings:
         table.add_row(
@@ -86,8 +86,8 @@ def _print_suppressed(suppressed: list[SuppressedFinding], console: Console) -> 
     table = Table(title=f"\nSuppressed findings ({len(suppressed)})", show_lines=True)
     table.add_column("Severity", no_wrap=True)
     table.add_column("Rule", no_wrap=True)
-    table.add_column("Resource")
-    table.add_column("Reason")
+    table.add_column("Resource", overflow="fold")
+    table.add_column("Reason", overflow="fold")
     table.add_column("Expires", no_wrap=True)
     for s in suppressed:
         table.add_row(
@@ -107,9 +107,9 @@ def _print_errors(errors: list[ScanError], console: Console) -> None:
     )
     table = Table(show_lines=True)
     table.add_column("Rule", no_wrap=True)
-    table.add_column("Operation")
-    table.add_column("Resource")
-    table.add_column("Error")
+    table.add_column("Operation", overflow="fold")
+    table.add_column("Resource", overflow="fold")
+    table.add_column("Error", overflow="fold")
     for e in errors:
         table.add_row(
             e.rule_id,
