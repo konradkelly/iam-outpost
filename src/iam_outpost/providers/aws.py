@@ -1,4 +1,4 @@
-"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-007."""
+"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-008."""
 
 import json
 import logging
@@ -458,6 +458,7 @@ class AWSProvider(CloudProvider):
             self.check_administrator_access,
             self.check_iam_full_access,
             self.check_privilege_escalation,
+            self.check_power_user_access,
         )
         self.errors = []
         findings: list[Finding] = []
@@ -764,11 +765,12 @@ class AWSProvider(CloudProvider):
                 )
         return findings
 
-    # -- AWS-IAM-005 and AWS-IAM-006 -------------------------------------------------------
+    # -- AWS-IAM-005, AWS-IAM-006 and AWS-IAM-008 ------------------------------------------
 
     def check_administrator_access(self) -> list[Finding]:
         return self._find_attachments(
             rule_id="AWS-IAM-005",
+            severity=Severity.CRITICAL,
             policy_name="AdministratorAccess",
             effect="has full access to the AWS account",
             remediation="Detach AdministratorAccess and attach a policy limited to the actions "
@@ -779,14 +781,27 @@ class AWSProvider(CloudProvider):
         # A separate rule, so accepting this doesn't also accept AdministratorAccess.
         return self._find_attachments(
             rule_id="AWS-IAM-006",
+            severity=Severity.CRITICAL,
             policy_name="IAMFullAccess",
             effect="has full control of IAM, which is enough to become an administrator",
             remediation="Detach IAMFullAccess and attach a policy limited to the IAM actions "
             "needed. Use a permissions boundary for anyone who must create roles or policies.",
         )
 
+    def check_power_user_access(self) -> list[Finding]:
+        # HIGH, as AWS-IAM-001 rates a customer's own policy with the same permissions.
+        return self._find_attachments(
+            rule_id="AWS-IAM-008",
+            severity=Severity.HIGH,
+            policy_name="PowerUserAccess",
+            effect="has full access to almost every AWS service except IAM",
+            remediation="Detach PowerUserAccess and attach a policy limited to the services and "
+            "actions needed. If developers need broad access, give it in a separate account "
+            "that holds no production resources.",
+        )
+
     def _find_attachments(
-        self, *, rule_id: str, policy_name: str, effect: str, remediation: str
+        self, *, rule_id: str, severity: Severity, policy_name: str, effect: str, remediation: str
     ) -> list[Finding]:
         """Users, groups and roles with the given AWS-managed policy attached."""
         # Any partition. A customer's own policy has an account ID in its ARN instead of "aws".
@@ -802,7 +817,7 @@ class AWSProvider(CloudProvider):
                 findings.append(
                     self._finding(
                         rule_id=rule_id,
-                        severity=Severity.CRITICAL,
+                        severity=severity,
                         resource_type=f"IAM{identity.kind}",
                         resource_name=identity.name,
                         resource_id=identity.arn,

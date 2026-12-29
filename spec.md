@@ -206,3 +206,8 @@ Anyone with full control of IAM can grant themselves any permission, so it is ra
   - `aws:ResourceTag/...` or `iam:ResourceTag/...`, with no wildcards
 - **Not evaluated:** `Deny` statements, permissions boundaries, organization policies, other named resources, combinations such as `iam:PassRole` with `lambda:CreateFunction`, and permissions outside IAM. The first three can cause false alarms and the rest can cause missed findings, so the README lists them.
 - **Failed reads:** A failed read of a policy, or of `get_account_authorization_details()`, is recorded for both `AWS-IAM-001` and `AWS-IAM-007`.
+
+## 16. v1.6: Power User Access (implemented)
+- **`AWS-IAM-008` (HIGH) - Power User Access Attachments:** Flag each user, group or role with the AWS-managed `PowerUserAccess` policy attached, in any AWS partition. A customer-managed policy with the same name does not count.
+- **Severity:** `HIGH`, because the policy allows every action except managing IAM, AWS Organizations and account settings. `AWS-IAM-001` gives a customer's own policy with the same permissions the same severity.
+- **Failed reads:** If `get_account_authorization_details()` fails, record it for `AWS-IAM-008` too.

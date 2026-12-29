@@ -24,6 +24,7 @@ MOTO_ACCOUNT_ID = "123456789012"  # moto's default account
 OTHER_ACCOUNT_ID = "210987654321"
 ADMINISTRATOR_ACCESS = "arn:aws:iam::aws:policy/AdministratorAccess"
 IAM_FULL_ACCESS = "arn:aws:iam::aws:policy/IAMFullAccess"
+POWER_USER_ACCESS = "arn:aws:iam::aws:policy/PowerUserAccess"
 
 
 @pytest.fixture
@@ -399,27 +400,29 @@ def test_inactive_old_key_not_flagged(key_user):
     assert findings_for("AWS-IAM-004", provider_at(days_from_now=100).run_all_checks()) == {}
 
 
-# -- AWS-IAM-005 and 006: AdministratorAccess and IAMFullAccess attachments --------------------
+# -- AWS-IAM-005, 006 and 008: attached AWS-managed policies with broad access -----------------
 
 
 @pytest.mark.parametrize("kind", ["user", "group", "role"])
 @pytest.mark.parametrize(
-    ("rule_id", "managed_policy", "other_policy"),
+    ("rule_id", "severity", "managed_policy", "other_policy"),
     [
-        ("AWS-IAM-005", ADMINISTRATOR_ACCESS, IAM_FULL_ACCESS),
-        ("AWS-IAM-006", IAM_FULL_ACCESS, ADMINISTRATOR_ACCESS),
+        ("AWS-IAM-005", Severity.CRITICAL, ADMINISTRATOR_ACCESS, IAM_FULL_ACCESS),
+        ("AWS-IAM-006", Severity.CRITICAL, IAM_FULL_ACCESS, POWER_USER_ACCESS),
+        ("AWS-IAM-008", Severity.HIGH, POWER_USER_ACCESS, ADMINISTRATOR_ACCESS),
     ],
 )
-def test_administrator_attachments(iam, kind, rule_id, managed_policy, other_policy):
+def test_broad_policy_attachments(iam, kind, rule_id, severity, managed_policy, other_policy):
     lookalike = iam.create_policy(
         PolicyName=managed_policy.split("/")[-1],
         PolicyDocument=policy_doc({"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}),
     )["Policy"]["Arn"]
     policies = {
-        "admin": managed_policy,
+        "broad": managed_policy,
         "other-rule": other_policy,
         "reader": "arn:aws:iam::aws:policy/ReadOnlyAccess",
         "own-policy": lookalike,
+        "similar-name": "arn:aws:iam::aws:policy/AmazonCognitoPowerUser",
     }
     arns = {}
     for name, policy_arn in policies.items():
@@ -430,10 +433,10 @@ def test_administrator_attachments(iam, kind, rule_id, managed_policy, other_pol
 
     found = findings_for(rule_id, provider_at().run_all_checks())
 
-    assert set(found) == {"admin"}
-    assert found["admin"].severity is Severity.CRITICAL
-    assert found["admin"].resource_type == f"IAM{kind.title()}"
-    assert found["admin"].resource_id == arns["admin"]
+    assert set(found) == {"broad"}
+    assert found["broad"].severity is severity
+    assert found["broad"].resource_type == f"IAM{kind.title()}"
+    assert found["broad"].resource_id == arns["broad"]
 
 
 # -- AWS-IAM-007: privilege escalation ---------------------------------------------------------
@@ -710,6 +713,7 @@ def test_failed_identity_listing_is_recorded_for_every_policy_rule(iam, fail_cal
         ("AWS-IAM-005", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-006", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-007", "GetAccountAuthorizationDetails", None),
+        ("AWS-IAM-008", "GetAccountAuthorizationDetails", None),
     ]
 
 

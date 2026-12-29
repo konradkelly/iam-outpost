@@ -17,6 +17,7 @@ A multi-cloud IAM governance and least-privilege auditing CLI built in Python an
 | `AWS-IAM-005` | CRITICAL | Users, groups and roles with the AWS-managed `AdministratorAccess` policy attached |
 | `AWS-IAM-006` | CRITICAL | Users, groups and roles with the AWS-managed `IAMFullAccess` policy attached, which lets them grant themselves any permission |
 | `AWS-IAM-007` | CRITICAL / HIGH | The same policies as `AWS-IAM-001`, if one narrower IAM permission can be enough to become an administrator: because the holder can grant themselves any permission, such as with `iam:PutUserPolicy` (CRITICAL), or can take over someone else's access, such as with `iam:CreateAccessKey` (HIGH) |
+| `AWS-IAM-008` | HIGH | Users, groups and roles with the AWS-managed `PowerUserAccess` policy attached, which allows almost everything except managing IAM |
 
 `AWS-IAM-007` looks for permissions that cover every user, group, role or policy, or the holder's own. It has limits:
 
