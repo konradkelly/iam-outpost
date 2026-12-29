@@ -12,7 +12,10 @@ from moto import mock_aws
 from iam_outpost import cli
 from iam_outpost.models import Severity
 from iam_outpost.providers.aws import (
+    SELF_GRANTING_ACTIONS,
+    TAKEOVER_ACTIONS,
     AWSProvider,
+    find_escalation_statements,
     find_risky_trust_statements,
     find_wildcard_statements,
 )
@@ -433,6 +436,157 @@ def test_administrator_attachments(iam, kind, rule_id, managed_policy, other_pol
     assert found["admin"].resource_id == arns["admin"]
 
 
+# -- AWS-IAM-007: privilege escalation ---------------------------------------------------------
+
+ACCOUNT_ARN = f"arn:aws:iam::{MOTO_ACCOUNT_ID}"
+ALICE = f"{ACCOUNT_ARN}:user/team/alice"
+OWN_USER = "arn:aws:iam::*:user/${aws:username}"
+
+
+def escalation(action, resource="*", condition=None, holder=ALICE):
+    """Severity and actions found in a policy with one statement, or None."""
+    statement = {"Effect": "Allow", "Action": action, "Resource": resource}
+    if condition:
+        statement["Condition"] = condition
+    risky = find_escalation_statements({"Statement": statement}, holder)
+    return (risky[0]["severity"], risky[0]["actions"]) if risky else None
+
+
+def test_escalation_actions_exist(iam):
+    actions = {f"iam:{name}" for name in iam.meta.service_model.operation_names}
+    assert set(SELF_GRANTING_ACTIONS | TAKEOVER_ACTIONS) <= actions
+
+
+@pytest.mark.parametrize("action", SELF_GRANTING_ACTIONS)
+def test_self_granting_actions_are_critical(action):
+    assert escalation(action) == ("CRITICAL", [action])
+
+
+@pytest.mark.parametrize("action", TAKEOVER_ACTIONS)
+def test_takeover_actions_are_high(action):
+    assert escalation(action) == ("HIGH", [action])
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        ("IAM:putuserpolicy", ["iam:PutUserPolicy"]),
+        ("iam:Put*", ["iam:PutGroupPolicy", "iam:PutRolePolicy", "iam:PutUserPolicy"]),
+        ("iam:*LoginProfile", ["iam:CreateLoginProfile", "iam:UpdateLoginProfile"]),
+        ("iam:Create?ccessKey", ["iam:CreateAccessKey"]),
+        (["s3:*", "iam:AddUserToGroup"], ["iam:AddUserToGroup"]),
+        (["iam:Get*", "iam:List*", "iam:CreateUser", "iam:PassRole"], None),
+        # AWS-IAM-001 already reports these as CRITICAL.
+        ("*", None),
+        ("iam:*", None),
+    ],
+)
+def test_escalation_action_patterns(action, expected):
+    found = escalation(action)
+    assert (found and found[1]) == expected
+
+
+@pytest.mark.parametrize(
+    ("action", "resource", "holder", "is_flagged"),
+    [
+        # Every resource of the right type.
+        ("iam:PutUserPolicy", "arn:aws:iam::*:user/*", ALICE, True),
+        ("iam:PutUserPolicy", ["arn:aws:s3:::b", f"{ACCOUNT_ARN}:*"], ALICE, True),
+        # Another type, another account, or only some names.
+        ("iam:PutUserPolicy", f"{ACCOUNT_ARN}:role/*", ALICE, False),
+        ("iam:PutUserPolicy", f"arn:aws:iam::{OTHER_ACCOUNT_ID}:user/*", ALICE, False),
+        ("iam:PutUserPolicy", f"{ACCOUNT_ARN}:user/app-*", ALICE, False),
+        ("iam:PutUserPolicy", f"{ACCOUNT_ARN}:user/bob", ALICE, False),
+        # Your own user, role, group or policy.
+        ("iam:PutUserPolicy", ALICE, ALICE, True),
+        ("iam:PutUserPolicy", f"{ACCOUNT_ARN}:user/team/*", ALICE, True),
+        ("iam:PutUserPolicy", OWN_USER, ALICE, True),
+        ("iam:PutUserPolicy", OWN_USER, f"{ACCOUNT_ARN}:policy/self-service", True),
+        ("iam:PutUserPolicy", OWN_USER, f"{ACCOUNT_ARN}:role/app", False),
+        ("iam:PutRolePolicy", f"{ACCOUNT_ARN}:role/app", f"{ACCOUNT_ARN}:role/app", True),
+        ("iam:PutGroupPolicy", f"{ACCOUNT_ARN}:group/dev", f"{ACCOUNT_ARN}:group/dev", True),
+        ("iam:CreatePolicyVersion", f"{ACCOUNT_ARN}:policy/p", f"{ACCOUNT_ARN}:policy/p", True),
+        # Managing your own credentials is normal, and AWS recommends allowing it.
+        ("iam:CreateAccessKey", OWN_USER, ALICE, False),
+        ("iam:UpdateLoginProfile", ALICE, ALICE, False),
+        # Other partitions, such as AWS GovCloud.
+        (
+            "iam:PutUserPolicy",
+            "arn:aws-us-gov:iam::*:user/*",
+            f"arn:aws-us-gov:iam::{MOTO_ACCOUNT_ID}:user/alice",
+            True,
+        ),
+    ],
+)
+def test_escalation_resources(action, resource, holder, is_flagged):
+    assert (escalation(action, resource, holder=holder) is not None) == is_flagged
+
+
+def test_escalation_with_not_resource():
+    statement = {"Effect": "Allow", "Action": "iam:PutUserPolicy", "NotResource": ALICE}
+    assert find_escalation_statements({"Statement": statement}, ALICE)
+
+
+def test_denied_escalation_action_is_not_flagged():
+    statement = {"Effect": "Deny", "Action": "iam:PutUserPolicy", "Resource": "*"}
+    assert find_escalation_statements({"Statement": statement}, ALICE) == []
+
+
+@pytest.mark.parametrize(
+    ("condition", "is_flagged"),
+    [
+        # Limits which policies can be attached.
+        ({"ArnEquals": {"iam:PolicyARN": f"{ACCOUNT_ARN}:policy/app-read"}}, False),
+        ({"ArnLike": {"iam:PolicyARN": f"{ACCOUNT_ARN}:policy/app-*"}}, False),
+        ({"ArnEquals": {"iam:PolicyARN": ADMINISTRATOR_ACCESS}}, True),
+        ({"ArnLike": {"iam:PolicyARN": "arn:aws:iam::aws:policy/*"}}, True),
+        ({"ArnNotEquals": {"iam:PolicyARN": ADMINISTRATOR_ACCESS}}, True),
+        # Requires a permissions boundary.
+        ({"StringEquals": {"iam:PermissionsBoundary": f"{ACCOUNT_ARN}:policy/limit"}}, False),
+        ({"StringLike": {"iam:PermissionsBoundary": "arn:aws:iam::*:policy/limit"}}, False),
+        ({"StringLike": {"iam:PermissionsBoundary": "*"}}, True),
+        # Limits which users can be changed.
+        ({"StringEquals": {"iam:ResourceTag/team": "web"}}, False),
+        ({"StringLike": {"aws:ResourceTag/team": "*"}}, True),
+        # Limits when or how, but not what.
+        ({"Bool": {"aws:MultiFactorAuthPresent": "true"}}, True),
+        ({"IpAddress": {"aws:SourceIp": "203.0.113.0/24"}}, True),
+    ],
+)
+def test_escalation_conditions(condition, is_flagged):
+    assert (escalation("iam:AttachUserPolicy", condition=condition) is not None) == is_flagged
+
+
+def test_privilege_escalation_findings(iam):
+    managed = {
+        "helpdesk": {"Action": "iam:UpdateLoginProfile", "Resource": "*"},
+        "own-keys": {"Action": "iam:*AccessKey*", "Resource": OWN_USER},
+    }
+    for name, grant in managed.items():
+        iam.create_policy(
+            PolicyName=name, PolicyDocument=policy_doc({"Effect": "Allow", **grant})
+        )
+    arn = create_identity(iam, "role", "deploy")
+    iam.put_role_policy(
+        RoleName="deploy",
+        PolicyName="self-edit",
+        PolicyDocument=policy_doc(
+            {"Effect": "Allow", "Action": "iam:PutRolePolicy", "Resource": arn}
+        ),
+    )
+
+    findings = provider_at().run_all_checks()
+    found = findings_for("AWS-IAM-007", findings)
+
+    assert len(findings) == 2  # and nothing from the other rules
+    assert set(found) == {"helpdesk", "deploy/self-edit"}
+    assert found["helpdesk"].severity is Severity.HIGH
+    assert "attached to 0 identities" in found["helpdesk"].description
+    assert found["deploy/self-edit"].severity is Severity.CRITICAL
+    assert found["deploy/self-edit"].resource_id == arn
+    assert "iam:PutRolePolicy, which can be used to gain" in found["deploy/self-edit"].description
+
+
 # -- Provider output and CLI -------------------------------------------------------------------
 
 
@@ -515,7 +669,13 @@ def test_unreadable_policy_is_recorded(iam, fail_call):
     arn = create_admin_policy(iam)
     fail_call("GetPolicyVersion")
 
-    assert scan(provider_at()) == ([], [("AWS-IAM-001", "GetPolicyVersion", arn)])
+    # Both rules that check policies may have missed something.
+    findings, errors = scan(provider_at())
+    assert findings == []
+    assert errors == [
+        ("AWS-IAM-001", "GetPolicyVersion", arn),
+        ("AWS-IAM-007", "GetPolicyVersion", arn),
+    ]
 
 
 def test_failed_listing_does_not_stop_other_rules(iam, fail_call):
@@ -543,12 +703,13 @@ def test_failed_identity_listing_is_recorded_for_every_policy_rule(iam, fail_cal
 
     findings, errors = scan(provider_at())
 
-    # The customer-managed half of AWS-IAM-001 uses other calls, so it still works.
+    # Customer-managed policies are read with other calls, so they are still checked.
     assert [f.resource_name for f in findings] == ["admin-star"]
     assert errors == [
         ("AWS-IAM-001", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-005", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-006", "GetAccountAuthorizationDetails", None),
+        ("AWS-IAM-007", "GetAccountAuthorizationDetails", None),
     ]
 
 
@@ -568,7 +729,7 @@ def test_findings_before_a_failed_page_are_kept(iam, monkeypatch):
     findings, errors = scan(provider_at())
 
     assert [f.resource_name for f in findings] == ["admin-star"]
-    assert errors == [("AWS-IAM-001", "ListPolicies", None)]
+    assert errors == [("AWS-IAM-001", "ListPolicies", None), ("AWS-IAM-007", "ListPolicies", None)]
 
 
 @pytest.mark.parametrize("operation", ["GetLoginProfile", "ListMFADevices"])

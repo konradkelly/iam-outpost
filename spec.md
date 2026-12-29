@@ -192,3 +192,17 @@ Anyone with full control of IAM can grant themselves any permission, so it is ra
 - **Fingerprint:** A hash of `rule_id`, `resource_id` and `resource_name`, so an alert keeps its identity when its description changes.
 - **Suppressed findings:** Included as results with a `suppressions` entry of kind `external`, holding the reason and expiry date.
 - **Incomplete scans:** `executionSuccessful` is `false`, and each failed read is listed in `toolExecutionNotifications`.
+
+## 15. v1.5: Privilege Escalation (implemented)
+**`AWS-IAM-007` (CRITICAL/HIGH) - Privilege Escalation Permissions** flags policies with an IAM permission that can be enough, without any other, to become an administrator. The list comes from https://pathfinding.cloud and Rhino Security Labs' "AWS IAM Privilege Escalation".
+- **Policies:** The same as `AWS-IAM-001`: customer-managed policies, and inline policies on users, groups and roles.
+- **`CRITICAL`, the holder can grant themselves any permission:** `iam:AttachUserPolicy`, `iam:AttachGroupPolicy`, `iam:AttachRolePolicy`, `iam:PutUserPolicy`, `iam:PutGroupPolicy`, `iam:PutRolePolicy`, `iam:CreatePolicyVersion`.
+- **`HIGH`, it depends on someone, or an old policy version, having more access to take over:** `iam:AddUserToGroup`, `iam:CreateAccessKey`, `iam:CreateLoginProfile`, `iam:UpdateLoginProfile`, `iam:SetDefaultPolicyVersion`, `iam:UpdateAssumeRolePolicy`.
+- **Actions:** Case-insensitive, with `*` and `?` anywhere in the pattern. Leave out statements that `AWS-IAM-001` rates `CRITICAL`, such as `iam:*`, so they are not reported twice.
+- **Resources:** Flag a statement if it covers every resource of the type the action needs, in the holder's account. Also flag `CRITICAL` actions on the holder's own user, group, role or policy, including `user/${aws:username}`. Do not flag `HIGH` actions on the holder's own user, because managing your own credentials is normal. Treat `NotResource` as every resource.
+- **Conditions that count:** The operators are those in section 11.3. A statement is not flagged if limited by:
+  - `iam:PolicyARN`, unless a value allows `AdministratorAccess` or `IAMFullAccess`
+  - `iam:PermissionsBoundary`, with at least part of a policy name
+  - `aws:ResourceTag/...` or `iam:ResourceTag/...`, with no wildcards
+- **Not evaluated:** `Deny` statements, permissions boundaries, organization policies, other named resources, combinations such as `iam:PassRole` with `lambda:CreateFunction`, and permissions outside IAM. The first three can cause false alarms and the rest can cause missed findings, so the README lists them.
+- **Failed reads:** A failed read of a policy, or of `get_account_authorization_details()`, is recorded for both `AWS-IAM-001` and `AWS-IAM-007`.

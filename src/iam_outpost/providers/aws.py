@@ -1,10 +1,11 @@
-"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-006."""
+"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-007."""
 
 import json
 import logging
 import re
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from typing import Any, NamedTuple
 from urllib.parse import unquote
 
@@ -16,6 +17,9 @@ from iam_outpost.providers.base import CloudProvider
 
 logger = logging.getLogger(__name__)
 
+# AWS-managed policies that make their holder an administrator.
+FULL_ACCESS_POLICIES = ("AdministratorAccess", "IAMFullAccess")
+
 STALE_KEY_DAYS = 90
 UNUSED_KEY_DAYS = 30
 
@@ -23,6 +27,31 @@ POLICY_REMEDIATION = (
     "Replace wildcard actions and NotAction with the specific actions the workload needs. "
     "IAM Access Analyzer can generate a policy from CloudTrail activity."
 )
+
+# Permissions that can be enough to become an administrator without any other, and the type of
+# resource each acts on. https://pathfinding.cloud lists how each one is used.
+# With these the holder can give any permission to themselves:
+SELF_GRANTING_ACTIONS = {
+    "iam:AttachGroupPolicy": "group",
+    "iam:AttachRolePolicy": "role",
+    "iam:AttachUserPolicy": "user",
+    "iam:CreatePolicyVersion": "policy",
+    "iam:PutGroupPolicy": "group",
+    "iam:PutRolePolicy": "role",
+    "iam:PutUserPolicy": "user",
+}
+# These only help if there is someone, or an old policy version, with more access to take over:
+TAKEOVER_ACTIONS = {
+    "iam:AddUserToGroup": "group",
+    "iam:CreateAccessKey": "user",
+    "iam:CreateLoginProfile": "user",
+    "iam:SetDefaultPolicyVersion": "policy",
+    "iam:UpdateAssumeRolePolicy": "role",
+    "iam:UpdateLoginProfile": "user",
+}
+# Stands for "any name" when testing a Resource pattern. IAM names can't contain "!", so only a
+# wildcard matches it.
+_ANY_NAME = "!!!!!!!!"
 
 # An account's root principal: "arn:aws:iam::123456789012:root", or the bare account ID.
 _ROOT_PRINCIPAL = re.compile(r"^(?:arn:aws[\w-]*:iam::)?(\d{12})(?::root)?$")
@@ -62,6 +91,9 @@ _SAFE_PRINCIPAL_ARN = re.compile(r"arn:[^:]*:(?:iam|sts)::\d{12}:[\w-]+/.*[^*?/]
 # "repo:my-org*", which also matches "my-org-evil".
 _SAFE_OIDC_CLAIM = re.compile(r"[^:/*?]+:[^:/*?]+[:/]|[^:/*?]+/")
 
+# At least part of a policy name: "arn:aws:iam::*:policy/team-*", but not "arn:aws:iam::*:policy/*".
+_SAFE_POLICY_ARN = re.compile(r"arn:[^:]*:iam::[^:]*:policy/.*[^*?/]")
+
 _ACCOUNT_ID = re.compile(r"(\d{12})$")
 _ARN_ACCOUNT = re.compile(r"arn:[^:]*:(?:iam|sts)::(\d{12}):")
 
@@ -74,6 +106,17 @@ class Identity(NamedTuple):
     arn: str
     inline_policies: list[dict]
     attached_policies: list[dict]
+
+
+class PermissionsPolicy(NamedTuple):
+    """A customer-managed policy, or an inline policy on a user, group or role."""
+
+    resource_type: str  # "IAMPolicy" or "IAMInlinePolicy"
+    name: str
+    arn: str  # an inline policy has no ARN of its own, so this is its user, group or role
+    document: dict
+    usage: str  # who has it, e.g., "attached to 2 identities"
+    metadata: dict
 
 
 def normalize_to_list(value: Any) -> list:
@@ -149,10 +192,10 @@ class _Constraint(NamedTuple):
 
 
 def _constraints(statement: dict) -> list[_Constraint]:
-    """The statement's conditions that can restrict who assumes the role.
+    """The statement's conditions that can restrict who or what it applies to.
 
     Negated operators, ...IfExists and ForAllValues are left out: they also pass when the key is
-    missing from the request, so they don't keep anyone out.
+    missing from the request, so they don't restrict anything.
     """
     constraints = []
     for operator, block in (statement.get("Condition") or {}).items():
@@ -186,6 +229,100 @@ def _limits(constraints: list[_Constraint], key: str, safe_wildcard: re.Pattern 
         c.key == key and c.values and (not c.allows_wildcards or all(is_known(v) for v in c.values))
         for c in constraints
     )
+
+
+def _matches(pattern: str, value: str) -> bool:
+    """IAM wildcard matching, where only * and ? are special."""
+    return fnmatchcase(value, pattern.replace("[", "[[]"))
+
+
+def _limits_target(constraints: list[_Constraint], partition: str) -> bool:
+    """Whether conditions limit what an escalation action can change, or which policy it attaches.
+
+    An action that doesn't support one of these keys is denied by the condition, so there is no
+    need to check which action the condition is for.
+    """
+    if _limits(constraints, "iam:permissionsboundary", _SAFE_POLICY_ARN):
+        return True
+    full_access = [f"arn:{partition}:iam::aws:policy/{name}" for name in FULL_ACCESS_POLICIES]
+    for c in constraints:
+        if c.key.startswith(("aws:resourcetag/", "iam:resourcetag/")) and _limits([c], c.key, None):
+            return True
+        if c.key == "iam:policyarn" and not any(
+            _matches(value, arn) if c.allows_wildcards else value == arn
+            for value in c.values
+            for arn in full_access
+        ):
+            return True
+    return False
+
+
+def _can_escalate(action: str, resource: str, holder_arn: str) -> bool:
+    """Whether `action` on `resource` covers every resource of its type, or the holder's own."""
+    account, _, holder = holder_arn.rpartition(":")
+    holder_type = holder.split("/")[0]
+    resource_type = (SELF_GRANTING_ACTIONS | TAKEOVER_ACTIONS)[action]
+    any_resource = f"{account}:{resource_type}/{_ANY_NAME}"
+    if _matches(resource, any_resource):
+        return True
+    if action not in SELF_GRANTING_ACTIONS:
+        return False  # Changing your own password or access keys gains nothing.
+    if resource_type == "user" and holder_type != "role":
+        # "${aws:username}" is whoever makes the request.
+        if _matches(resource.replace("${aws:username}", _ANY_NAME), any_resource):
+            return True
+    return resource_type == holder_type and _matches(resource, holder_arn)
+
+
+def find_escalation_statements(policy_doc: dict, holder_arn: str) -> list[dict]:
+    """Allow statements with a permission that can be enough to become an administrator.
+
+    `holder_arn` is the user, group or role an inline policy is on, or a managed policy's own ARN.
+    Statements that AWS-IAM-001 already rates CRITICAL, such as "iam:*", are left out.
+    """
+    risky = []
+    for statement in normalize_to_list(policy_doc.get("Statement")):
+        if statement.get("Effect") != "Allow":
+            continue
+        wildcards = find_wildcard_statements({"Statement": statement})
+        if wildcards and _worst(wildcards) is Severity.CRITICAL:
+            continue
+        if _limits_target(_constraints(statement), holder_arn.split(":")[1]):
+            continue
+        patterns = [a.lower() for a in normalize_to_list(statement.get("Action"))]
+        # NotResource covers everything except a list, so treat it as everything.
+        resources = normalize_to_list(statement.get("Resource")) or ["*"]
+        actions = [
+            action
+            for action in sorted(SELF_GRANTING_ACTIONS | TAKEOVER_ACTIONS)
+            if any(_matches(pattern, action.lower()) for pattern in patterns)
+            and any(_can_escalate(action, resource, holder_arn) for resource in resources)
+        ]
+        if not actions:
+            continue
+        self_granting = any(action in SELF_GRANTING_ACTIONS for action in actions)
+        risky.append(
+            {
+                "sid": statement.get("Sid", "NoSid"),
+                "severity": (Severity.CRITICAL if self_granting else Severity.HIGH).value,
+                "actions": actions,
+                "resources": resources,
+            }
+        )
+    return risky
+
+
+def _describe_escalation(risky: list[dict]) -> str:
+    actions = sorted({action for statement in risky for action in statement["actions"]})
+    groups = (
+        (SELF_GRANTING_ACTIONS, "which can be used to gain any permission"),
+        (TAKEOVER_ACTIONS, "which can be used to take over someone else's access"),
+    )
+    parts = []
+    for group, effect in groups:
+        if allowed := [action for action in actions if action in group]:
+            parts.append(f"Allows {', '.join(allowed)}, {effect}")
+    return "; ".join(parts)
 
 
 def _limits_caller(constraints: list[_Constraint]) -> bool:
@@ -306,6 +443,7 @@ class AWSProvider(CloudProvider):
         self._clock = clock or (lambda: datetime.now(UTC))
         self._users: list[dict] | None = None
         self._identities: list[Identity] | None = None
+        self._managed_policies: list[PermissionsPolicy] | None = None
 
     @property
     def provider_name(self) -> str:
@@ -313,13 +451,13 @@ class AWSProvider(CloudProvider):
 
     def run_all_checks(self) -> list[Finding]:
         checks = (
-            self.check_customer_managed_policies,
-            self.check_inline_policies,
+            self.check_permissions_policies,
             self.check_role_trust_policies,
             self.check_users_without_mfa,
             self.check_access_keys,
             self.check_administrator_access,
             self.check_iam_full_access,
+            self.check_privilege_escalation,
         )
         self.errors = []
         findings: list[Finding] = []
@@ -404,6 +542,57 @@ class AWSProvider(CloudProvider):
         self._identities = identities
         return identities
 
+    def _list_managed_policies(self, rule_id: str) -> list[PermissionsPolicy]:
+        """Customer-managed policies, each with its default version's document."""
+        if self._managed_policies is not None:
+            return self._managed_policies
+        errors_before = len(self.errors)
+        policies = []
+        for policy in self._list_resources(rule_id, "list_policies", "Policies", Scope="Local"):
+            arn = policy["Arn"]
+            try:
+                version = self.iam.get_policy_version(
+                    PolicyArn=arn, VersionId=policy["DefaultVersionId"]
+                )
+            except ClientError as err:
+                self._record_error(rule_id, err, arn)
+                continue
+            attachments = policy.get("AttachmentCount", 0)
+            policies.append(
+                PermissionsPolicy(
+                    resource_type="IAMPolicy",
+                    name=policy["PolicyName"],
+                    arn=arn,
+                    document=parse_policy_document(version["PolicyVersion"]["Document"]),
+                    usage=f"attached to {attachments} identities",
+                    metadata={"attachment_count": attachments},
+                )
+            )
+        if len(self.errors) == errors_before:
+            # As in _list_users, so a failure is recorded for every rule it affects.
+            self._managed_policies = policies
+        return policies
+
+    def _list_permissions_policies(self, rule_id: str) -> list[PermissionsPolicy]:
+        """Every customer-managed policy, and every inline policy on a user, group or role."""
+        policies = list(self._list_managed_policies(rule_id))
+        for identity in self._list_identities(rule_id):
+            for policy in identity.inline_policies:
+                policies.append(
+                    PermissionsPolicy(
+                        resource_type="IAMInlinePolicy",
+                        name=f"{identity.name}/{policy['PolicyName']}",
+                        arn=identity.arn,
+                        document=parse_policy_document(policy["PolicyDocument"]),
+                        usage=f"inline on {identity.kind.lower()} {identity.name}",
+                        metadata={
+                            "identity_type": f"IAM{identity.kind}",
+                            "policy_name": policy["PolicyName"],
+                        },
+                    )
+                )
+        return policies
+
     def _account_id(self, rule_id: str) -> str | None:
         try:
             return self.session.client("sts").get_caller_identity()["Account"]
@@ -421,67 +610,25 @@ class AWSProvider(CloudProvider):
 
     # -- AWS-IAM-001 -----------------------------------------------------------------------
 
-    def check_customer_managed_policies(self) -> list[Finding]:
+    def check_permissions_policies(self) -> list[Finding]:
         findings = []
-        for policy in self._list_resources(
-            "AWS-IAM-001", "list_policies", "Policies", Scope="Local"
-        ):
-            arn = policy["Arn"]
-            try:
-                version = self.iam.get_policy_version(
-                    PolicyArn=arn, VersionId=policy["DefaultVersionId"]
-                )
-            except ClientError as err:
-                self._record_error("AWS-IAM-001", err, arn)
-                continue
-
-            risky = find_wildcard_statements(
-                parse_policy_document(version["PolicyVersion"]["Document"])
-            )
+        for policy in self._list_permissions_policies("AWS-IAM-001"):
+            risky = find_wildcard_statements(policy.document)
             if not risky:
                 continue
-            attachments = policy.get("AttachmentCount", 0)
             findings.append(
                 self._finding(
                     rule_id="AWS-IAM-001",
                     severity=_worst(risky),
-                    resource_type="IAMPolicy",
-                    resource_name=policy["PolicyName"],
-                    resource_id=arn,
+                    resource_type=policy.resource_type,
+                    resource_name=policy.name,
+                    resource_id=policy.arn,
                     title="Permissions policy is over-permissive",
-                    description=f"{_describe_grants(risky)}; "
-                    f"attached to {attachments} identities.",
+                    description=f"{_describe_grants(risky)}; {policy.usage}.",
                     remediation=POLICY_REMEDIATION,
-                    metadata={"attachment_count": attachments, "statements": risky},
+                    metadata=policy.metadata | {"statements": risky},
                 )
             )
-        return findings
-
-    def check_inline_policies(self) -> list[Finding]:
-        findings = []
-        for identity in self._list_identities("AWS-IAM-001"):
-            for policy in identity.inline_policies:
-                risky = find_wildcard_statements(parse_policy_document(policy["PolicyDocument"]))
-                if not risky:
-                    continue
-                findings.append(
-                    self._finding(
-                        rule_id="AWS-IAM-001",
-                        severity=_worst(risky),
-                        resource_type="IAMInlinePolicy",
-                        resource_name=f"{identity.name}/{policy['PolicyName']}",
-                        resource_id=identity.arn,
-                        title="Permissions policy is over-permissive",
-                        description=f"{_describe_grants(risky)}; "
-                        f"inline on {identity.kind.lower()} {identity.name}.",
-                        remediation=POLICY_REMEDIATION,
-                        metadata={
-                            "identity_type": f"IAM{identity.kind}",
-                            "policy_name": policy["PolicyName"],
-                            "statements": risky,
-                        },
-                    )
-                )
         return findings
 
     # -- AWS-IAM-002 -----------------------------------------------------------------------
@@ -665,4 +812,29 @@ class AWSProvider(CloudProvider):
                         metadata={"policy_arn": policy["PolicyArn"]},
                     )
                 )
+        return findings
+
+    # -- AWS-IAM-007 -----------------------------------------------------------------------
+
+    def check_privilege_escalation(self) -> list[Finding]:
+        findings = []
+        for policy in self._list_permissions_policies("AWS-IAM-007"):
+            risky = find_escalation_statements(policy.document, policy.arn)
+            if not risky:
+                continue
+            findings.append(
+                self._finding(
+                    rule_id="AWS-IAM-007",
+                    severity=_worst(risky),
+                    resource_type=policy.resource_type,
+                    resource_name=policy.name,
+                    resource_id=policy.arn,
+                    title="Policy allows privilege escalation",
+                    description=f"{_describe_escalation(risky)}; {policy.usage}.",
+                    remediation="Limit Resource to the users, groups, roles or policies that need "
+                    "managing, and leave out the policy's own holders. To delegate IAM "
+                    "administration, require an iam:PermissionsBoundary condition.",
+                    metadata=policy.metadata | {"statements": risky},
+                )
+            )
         return findings
