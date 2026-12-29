@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify AWS credentials, run lint and tests, then run the IAM Outpost scan.
 #
-# Usage: scripts/run_audit.sh [--profile NAME] [--output table|json] [-- EXTRA_ARGS...]
+# Usage: scripts/run_audit.sh [--profile NAME] [--output table|json|sarif] [-- EXTRA_ARGS...]
 #   Anything after "--" is passed to iam_outpost, e.g. -- --fail-on HIGH
 #
 # Status messages and lint/test output go to stderr, so stdout carries only the report

@@ -38,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--provider", choices=list(PROVIDERS), default="aws")
     parser.add_argument("--profile", help="AWS CLI profile name (default: the usual AWS chain)")
-    parser.add_argument("--output", choices=["table", "json"], default="table")
+    parser.add_argument("--output", choices=["table", "json", "sarif"], default="table")
     parser.add_argument(
         "--fail-on",
         type=str.upper,

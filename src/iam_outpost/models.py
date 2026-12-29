@@ -32,7 +32,7 @@ class Finding:
     resource_type: str  # e.g., "IAMPolicy", "IAMRole", "IAMUser"
     resource_name: str
     resource_id: str  # ARN for AWS, Resource ID for Azure
-    title: str
+    title: str  # the same for every finding with this rule_id and severity
     description: str
     remediation: str
     metadata: dict = field(default_factory=dict)

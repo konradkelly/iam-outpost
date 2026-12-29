@@ -170,6 +170,21 @@ def test_inline_policies(iam, kind):
     assert found["app/full"].resource_id == arn
 
 
+def test_managed_and_inline_findings_share_a_title(iam):
+    """SARIF has one title per rule and severity, so it must fit both kinds of policy."""
+    create_admin_policy(iam)
+    create_identity(iam, "user", "app")
+    iam.put_user_policy(
+        UserName="app",
+        PolicyName="full",
+        PolicyDocument=policy_doc({"Effect": "Allow", "Action": "*", "Resource": "*"}),
+    )
+    found = findings_for("AWS-IAM-001", provider_at().run_all_checks())
+
+    assert set(found) == {"admin-star", "app/full"}
+    assert len({f.title for f in found.values()}) == 1
+
+
 # -- AWS-IAM-002: over-permissive role trust policies ------------------------------------------
 
 

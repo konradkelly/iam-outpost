@@ -1,4 +1,4 @@
-"""Render findings as a Rich table or as JSON. Knows nothing about individual clouds."""
+"""Render findings as a Rich table, JSON or SARIF. Knows nothing about individual clouds."""
 
 import json
 import sys
@@ -9,6 +9,7 @@ from rich.table import Table
 from rich.text import Text
 
 from iam_outpost.models import Finding, ScanError, Severity
+from iam_outpost.sarif import render_sarif
 from iam_outpost.suppressions import SuppressedFinding
 
 SEVERITY_STYLES = {
@@ -128,5 +129,7 @@ def report(
 ) -> None:
     if output_format == "json":
         sys.stdout.write(render_json(findings, suppressed, errors) + "\n")
+    elif output_format == "sarif":
+        sys.stdout.write(render_sarif(findings, suppressed, errors) + "\n")
     else:
         render_table(findings, suppressed, errors, console)

@@ -28,6 +28,7 @@ pip install -e ".[dev]"
 ```bash
 iam_outpost                                  # default AWS credentials, table output
 iam_outpost --profile prod --output json
+iam_outpost --output sarif                   # for GitHub code scanning
 iam_outpost --fail-on HIGH                   # exit 1 if any finding is HIGH or CRITICAL
 iam_outpost --suppressions accepted.toml     # leave accepted findings out of --fail-on
 iam_outpost --verbose                        # debug logging to stderr
@@ -84,6 +85,26 @@ Copy `rule_id`, `resource_id`, `resource_name` and `severity` from the JSON outp
 Suppressed findings are still reported, in their own section with the reason, but they don't count for `--fail-on`. An entry applies through its `expires` date (UTC), and then the finding counts again. It also counts again if it becomes more severe than the `severity` you accepted. You get a warning in both cases, and about entries that no longer match anything. A mistake in the file is an error (exit code `2`).
 
 A change that keeps the same severity is not noticed. For example, a policy accepted for `s3:*` stays suppressed if it changes to `ec2:*`, since both are HIGH. Keep expiry dates short.
+
+### GitHub code scanning
+
+`--output sarif` writes [SARIF](https://sarifweb.azurewebsites.net/) 2.1.0, which GitHub can show under **Security and quality > Code scanning**. Private repositories need GitHub Code Security enabled. In a workflow job that already has AWS credentials and `security-events: write` permission:
+
+```yaml
+- run: iam_outpost --output sarif > iam-outpost.sarif
+- uses: github/codeql-action/upload-sarif@v4
+  with:
+    sarif_file: iam-outpost.sarif
+    category: iam-outpost
+```
+
+- **Leave out `--fail-on` here.** Exit code `1` would stop the job before the upload.
+- **Don't upload an incomplete scan.** GitHub closes alerts that are missing from the latest upload, so findings that couldn't be read would look fixed. The steps above are safe because exit code `2` stops the job. Don't add `if: always()` to the upload.
+- **Paths aren't real files.** GitHub requires one, so each finding gets a path such as `aws/IAMUser/alice`. The ARN is in the SARIF file.
+- **Rule IDs include the severity**, such as `AWS-IAM-001/HIGH`, because GitHub sets severity per rule. If a finding's severity changes, the old alert closes and a new one opens.
+- **Suppressed findings are marked as suppressed**, with the reason. GitHub doesn't list this among the SARIF properties it supports, so expect them to appear as open alerts, and dismiss them there.
+
+The file contains account IDs, user names and access key IDs. Don't save it as a workflow artifact in a public repository.
 
 ### Full audit script
 

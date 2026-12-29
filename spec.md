@@ -183,3 +183,12 @@ Anyone with full control of IAM can grant themselves any permission, so it is ra
 - **`AWS-IAM-001`:** `iam:*` is `CRITICAL`, whatever its `Resource`. Other service-wide wildcards stay `HIGH`. `Allow` with `NotAction` is `CRITICAL` unless the list includes `iam:*`, and otherwise `HIGH`. Action names are case-insensitive.
 - **`AWS-IAM-006` (CRITICAL) - IAM Full Access Attachments:** Flag each user, group or role with the AWS-managed `IAMFullAccess` policy attached, in any AWS partition. It is separate from `AWS-IAM-005` so that suppressing one does not suppress the other.
 - **Failed reads:** If `get_account_authorization_details()` fails, record it for `AWS-IAM-006` too.
+
+## 14. v1.4: SARIF Output (implemented)
+`--output sarif` writes SARIF 2.1.0 for GitHub code scanning. Implemented in `src/iam_outpost/sarif.py`, which is cloud-agnostic, and tested in `tests/test_sarif.py`. Exit codes are the same as for the other formats.
+- **Rules:** One SARIF rule per `rule_id` and severity, with the ID `<rule_id>/<severity>`, because GitHub reads severity from the rule. Only rules with findings are listed. Every finding with the same `rule_id` and severity must therefore have the same `title`, so both kinds of `AWS-IAM-001` finding are titled "Permissions policy is over-permissive".
+- **Severity:** `level` is `error` for `CRITICAL` and `HIGH`, `warning` for `MEDIUM` and `note` for `LOW`. `security-severity` is a score in the range GitHub uses for the same severity.
+- **Location:** GitHub requires a file path, so use the relative path `<provider>/<resource_type>/<resource_name>`, percent-encoded. `resource_id` goes in `logicalLocations`.
+- **Fingerprint:** A hash of `rule_id`, `resource_id` and `resource_name`, so an alert keeps its identity when its description changes.
+- **Suppressed findings:** Included as results with a `suppressions` entry of kind `external`, holding the reason and expiry date.
+- **Incomplete scans:** `executionSuccessful` is `false`, and each failed read is listed in `toolExecutionNotifications`.

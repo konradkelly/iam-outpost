@@ -448,7 +448,7 @@ class AWSProvider(CloudProvider):
                     resource_type="IAMPolicy",
                     resource_name=policy["PolicyName"],
                     resource_id=arn,
-                    title="Customer-managed policy is over-permissive",
+                    title="Permissions policy is over-permissive",
                     description=f"{_describe_grants(risky)}; "
                     f"attached to {attachments} identities.",
                     remediation=POLICY_REMEDIATION,
@@ -471,7 +471,7 @@ class AWSProvider(CloudProvider):
                         resource_type="IAMInlinePolicy",
                         resource_name=f"{identity.name}/{policy['PolicyName']}",
                         resource_id=identity.arn,
-                        title="Inline policy is over-permissive",
+                        title="Permissions policy is over-permissive",
                         description=f"{_describe_grants(risky)}; "
                         f"inline on {identity.kind.lower()} {identity.name}.",
                         remediation=POLICY_REMEDIATION,
