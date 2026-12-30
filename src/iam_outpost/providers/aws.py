@@ -1,4 +1,4 @@
-"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-008."""
+"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-009."""
 
 import json
 import logging
@@ -53,6 +53,14 @@ TAKEOVER_ACTIONS = {
 # wildcard matches it.
 _ANY_NAME = "!!!!!!!!"
 
+# Ways to run a new Lambda function: directly, by letting someone else invoke it, or by connecting
+# it to a source of events such as a queue.
+LAMBDA_RUN_ACTIONS = (
+    "lambda:InvokeFunction",
+    "lambda:AddPermission",
+    "lambda:CreateEventSourceMapping",
+)
+
 # An account's root principal: "arn:aws:iam::123456789012:root", or the bare account ID.
 _ROOT_PRINCIPAL = re.compile(r"^(?:arn:aws[\w-]*:iam::)?(\d{12})(?::root)?$")
 
@@ -106,6 +114,7 @@ class Identity(NamedTuple):
     arn: str
     inline_policies: list[dict]
     attached_policies: list[dict]
+    groups: list[str]  # the names of a user's groups
 
 
 class PermissionsPolicy(NamedTuple):
@@ -325,6 +334,119 @@ def _describe_escalation(risky: list[dict]) -> str:
     return "; ".join(parts)
 
 
+def _overlap(a: str, b: str) -> bool:
+    """Whether any value matches both of these IAM wildcard patterns."""
+    # row[j] says whether the part of `a` read so far and the first j characters of `b` overlap.
+    row = [True]
+    for char in b:
+        row.append(row[-1] and char == "*")
+    for char_a in a:
+        above, row = row, [row[0] and char_a == "*"]
+        for j, char_b in enumerate(b, start=1):
+            if char_a == "*" or char_b == "*":
+                row.append(above[j] or row[j - 1])
+            else:
+                row.append(above[j - 1] and (char_a == char_b or "?" in (char_a, char_b)))
+    return row[-1]
+
+
+def _allows_action(statement: dict, action: str) -> bool:
+    """Whether an Allow statement covers `action`, by naming it or by not excluding it."""
+
+    def is_listed(element: str) -> bool:
+        patterns = normalize_to_list(statement.get(element))
+        return any(_matches(pattern.lower(), action.lower()) for pattern in patterns)
+
+    return not is_listed("NotAction") if "NotAction" in statement else is_listed("Action")
+
+
+def _blocks_lambda_use(constraints: list[_Constraint], action: str) -> bool:
+    """Whether conditions stop `action` from being used to give a role to a Lambda function.
+
+    A condition on a key that the action doesn't support denies the action.
+    """
+    for c in constraints:
+        if c.key == "iam:passedtoservice" and action == "iam:PassRole":
+            services = [value.lower() for value in c.values]
+            if not any(
+                _matches(service, "lambda.amazonaws.com")
+                if c.allows_wildcards
+                else service == "lambda.amazonaws.com"
+                for service in services
+            ):
+                return True
+        elif c.key in ("iam:passedtoservice", "iam:policyarn", "iam:permissionsboundary"):
+            return True
+    return False
+
+
+def find_lambda_escalation(policies: list[tuple[str, dict]], holder_arn: str) -> list[dict]:
+    """The grants that together let a user, group or role run code as any role Lambda can use.
+
+    `policies` has the name and document of every policy the holder has, because the permissions
+    can come from different ones. The result is empty if a permission is missing, or if the holder
+    already has full control of IAM and so gains nothing.
+    """
+    _, partition, _, _, account_id, _ = holder_arn.split(":", 5)
+    any_role = f"arn:{partition}:iam::{account_id}:role/{_ANY_NAME}"
+    any_function = f"arn:{partition}:lambda:*:{account_id}:function:*"
+
+    statements = []
+    for name, document in policies:
+        for statement in normalize_to_list(document.get("Statement")):
+            if statement.get("Effect") != "Allow":
+                continue
+            # NotResource covers everything except a list, so treat it as everything.
+            resources = normalize_to_list(statement.get("Resource")) or ["*"]
+            wildcards = find_wildcard_statements({"Statement": statement})
+            if wildcards and _worst(wildcards) is Severity.CRITICAL:
+                if any(_matches(resource, any_role) for resource in resources):
+                    if not statement.get("Condition"):
+                        return []
+                    # Full control for some requests only, so look at the other statements.
+                    continue
+            statements.append((name, statement, resources))
+
+    def grants(action: str, covers: Callable[[str], bool]) -> list[dict]:
+        """Where `action` is allowed on a resource that `covers` accepts."""
+        found = []
+        for name, statement, resources in statements:
+            covered = [resource for resource in resources if covers(resource)]
+            if (
+                covered
+                and _allows_action(statement, action)
+                and not _blocks_lambda_use(_constraints(statement), action)
+            ):
+                found.append(
+                    {
+                        "action": action,
+                        "policy": name,
+                        "sid": statement.get("Sid", "NoSid"),
+                        "resources": covered,
+                    }
+                )
+        return found
+
+    pass_role = grants("iam:PassRole", lambda resource: _matches(resource, any_role))
+    # The holder names the new function, so permission for some names is enough.
+    create = grants("lambda:CreateFunction", lambda resource: _overlap(resource, any_function))
+    new_functions = [resource for grant in create for resource in grant["resources"]]
+
+    def covers_new_function(resource: str) -> bool:
+        return _overlap(resource, any_function) and any(
+            _overlap(resource, function) for function in new_functions
+        )
+
+    run = []
+    for action in LAMBDA_RUN_ACTIONS:
+        if action == "lambda:CreateEventSourceMapping":
+            # It has no resource type, so it is only allowed on "*".
+            run += grants(action, lambda resource: _matches(resource, _ANY_NAME))
+        else:
+            run += grants(action, covers_new_function)
+    return pass_role + create + run if pass_role and create and run else []
+
+
 def _limits_caller(constraints: list[_Constraint]) -> bool:
     """Whether conditions limit callers to an AWS organization or to specific principals."""
     return (
@@ -459,6 +581,7 @@ class AWSProvider(CloudProvider):
             self.check_iam_full_access,
             self.check_privilege_escalation,
             self.check_power_user_access,
+            self.check_lambda_escalation,
         )
         self.errors = []
         findings: list[Finding] = []
@@ -533,6 +656,7 @@ class AWSProvider(CloudProvider):
                                 arn=detail["Arn"],
                                 inline_policies=detail.get(f"{kind}PolicyList", []),
                                 attached_policies=detail.get("AttachedManagedPolicies", []),
+                                groups=detail.get("GroupList", []),
                             )
                         )
         except ClientError as err:
@@ -593,6 +717,39 @@ class AWSProvider(CloudProvider):
                     )
                 )
         return policies
+
+    def _policies_by_identity(
+        self, rule_id: str, identities: list[Identity]
+    ) -> dict[str, list[tuple[str, dict]]]:
+        """The name and document of every policy that each identity has, by the identity's ARN.
+
+        A user's list doesn't include the policies of its groups.
+        """
+        documents = {p.arn: p.document for p in self._list_managed_policies(rule_id)}
+        policies = {}
+        for identity in identities:
+            held = [
+                (policy["PolicyName"], parse_policy_document(policy["PolicyDocument"]))
+                for policy in identity.inline_policies
+            ]
+            for policy in identity.attached_policies:
+                arn = policy["PolicyArn"]
+                if arn not in documents and arn.split(":")[4] == "aws":
+                    documents[arn] = self._read_aws_managed_policy(rule_id, arn)
+                # Missing if the read failed, which is already recorded.
+                if document := documents.get(arn):
+                    held.append((policy["PolicyName"], document))
+            policies[identity.arn] = held
+        return policies
+
+    def _read_aws_managed_policy(self, rule_id: str, arn: str) -> dict | None:
+        try:
+            version_id = self.iam.get_policy(PolicyArn=arn)["Policy"]["DefaultVersionId"]
+            version = self.iam.get_policy_version(PolicyArn=arn, VersionId=version_id)
+        except ClientError as err:
+            self._record_error(rule_id, err, arn)
+            return None
+        return parse_policy_document(version["PolicyVersion"]["Document"])
 
     def _account_id(self, rule_id: str) -> str | None:
         try:
@@ -850,6 +1007,51 @@ class AWSProvider(CloudProvider):
                     "managing, and leave out the policy's own holders. To delegate IAM "
                     "administration, require an iam:PermissionsBoundary condition.",
                     metadata=policy.metadata | {"statements": risky},
+                )
+            )
+        return findings
+
+    # -- AWS-IAM-009 -----------------------------------------------------------------------
+
+    def check_lambda_escalation(self) -> list[Finding]:
+        # Only AWS can use or change service-linked roles.
+        identities = [
+            identity
+            for identity in self._list_identities("AWS-IAM-009")
+            if ":role/aws-service-role/" not in identity.arn
+        ]
+        policies = self._policies_by_identity("AWS-IAM-009", identities)
+        group_arns = {i.name: i.arn for i in identities if i.kind == "Group"}
+        findings = []
+        for identity in identities:
+            own = policies[identity.arn]
+            groups = [policies[group_arns[name]] for name in identity.groups if name in group_arns]
+            grants = find_lambda_escalation(sum(groups, own), identity.arn)
+            if not grants:
+                continue
+            if own_grants := find_lambda_escalation(own, identity.arn):
+                grants = own_grants
+            elif any(find_lambda_escalation(group, identity.arn) for group in groups):
+                continue  # The finding for that group is enough.
+            subject = f"{identity.kind} {identity.name}"
+            if identity.kind == "Group":
+                subject = f"Every member of group {identity.name}"
+            sources = dict.fromkeys(f"{g['action']} (in {g['policy']})" for g in grants)
+            findings.append(
+                self._finding(
+                    rule_id="AWS-IAM-009",
+                    severity=Severity.HIGH,
+                    resource_type=f"IAM{identity.kind}",
+                    resource_name=identity.name,
+                    resource_id=identity.arn,
+                    title="Can run code as another role through Lambda",
+                    description=f"{subject} can create a Lambda function with any role that "
+                    "Lambda can use, and run code with that role's permissions. Allowed by "
+                    f"{', '.join(sources)}.",
+                    remediation="Limit iam:PassRole to the specific roles that this identity's "
+                    "Lambda functions need. An iam:PassedToService condition is not enough by "
+                    "itself.",
+                    metadata={"grants": grants},
                 )
             )
         return findings

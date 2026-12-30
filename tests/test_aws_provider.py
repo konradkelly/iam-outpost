@@ -15,7 +15,9 @@ from iam_outpost.providers.aws import (
     SELF_GRANTING_ACTIONS,
     TAKEOVER_ACTIONS,
     AWSProvider,
+    _overlap,
     find_escalation_statements,
+    find_lambda_escalation,
     find_risky_trust_statements,
     find_wildcard_statements,
 )
@@ -590,6 +592,211 @@ def test_privilege_escalation_findings(iam):
     assert "iam:PutRolePolicy, which can be used to gain" in found["deploy/self-edit"].description
 
 
+# -- AWS-IAM-009: running code as another role through Lambda -----------------------------------
+
+FUNCTIONS = f"arn:aws:lambda:us-east-1:{MOTO_ACCOUNT_ID}:function"
+PASS_ANY_ROLE = {"Effect": "Allow", "Action": "iam:PassRole", "Resource": "*"}
+CREATE_AND_INVOKE = {
+    "Effect": "Allow",
+    "Action": ["lambda:CreateFunction", "lambda:InvokeFunction"],
+    "Resource": "*",
+}
+LAMBDA_FULL_ACCESS = "arn:aws:iam::aws:policy/AWSLambda_FullAccess"
+
+
+def lambda_actions(*statements, holder=ALICE):
+    """The actions that make up the combination when each statement is in its own policy."""
+    policies = [(f"policy-{i}", {"Statement": s}) for i, s in enumerate(statements)]
+    return [grant["action"] for grant in find_lambda_escalation(policies, holder)]
+
+
+def allow(action, resource="*", condition=None):
+    statement = {"Effect": "Allow", "Action": action, "Resource": resource}
+    return statement | ({"Condition": condition} if condition else {})
+
+
+@pytest.mark.parametrize(
+    "run_action",
+    ["lambda:InvokeFunction", "lambda:AddPermission", "lambda:CreateEventSourceMapping"],
+)
+def test_lambda_combination_needs_all_three_permissions(run_action):
+    combination = ["iam:PassRole", "lambda:CreateFunction", run_action]
+    statements = [allow(action) for action in combination]
+
+    assert lambda_actions(*statements) == combination
+    for missing in range(3):
+        assert lambda_actions(*(s for i, s in enumerate(statements) if i != missing)) == []
+
+
+@pytest.mark.parametrize(
+    ("resource", "condition", "is_flagged"),
+    [
+        (f"{ACCOUNT_ARN}:role/*", None, True),
+        (f"{ACCOUNT_ARN}:role/lambda-basic", None, False),
+        (f"{ACCOUNT_ARN}:role/app-*", None, False),
+        (f"arn:aws:iam::{OTHER_ACCOUNT_ID}:role/*", None, False),
+        ("*", {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}, True),
+        ("*", {"StringLike": {"iam:PassedToService": "*.amazonaws.com"}}, True),
+        ("*", {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}, False),
+        ("*", {"StringEquals": {"iam:PassedToService": "*.amazonaws.com"}}, False),
+        # AWS says not to rely on role tags to limit iam:PassRole.
+        ("*", {"StringEquals": {"iam:ResourceTag/team": "web"}}, True),
+        # iam:PassRole doesn't support this key, so the condition denies it.
+        ("*", {"ArnEquals": {"iam:PolicyARN": ADMINISTRATOR_ACCESS}}, False),
+    ],
+)
+def test_lambda_combination_pass_role_limits(resource, condition, is_flagged):
+    found = lambda_actions(allow("iam:PassRole", resource, condition), CREATE_AND_INVOKE)
+    assert bool(found) == is_flagged
+
+
+@pytest.mark.parametrize(
+    ("create_on", "run_action", "run_on", "is_flagged"),
+    [
+        # The holder can name the new function to suit both permissions.
+        (f"{FUNCTIONS}:app-*", "lambda:InvokeFunction", f"{FUNCTIONS}:app-*", True),
+        (f"{FUNCTIONS}:app-*", "lambda:InvokeFunction", f"{FUNCTIONS}:*-dev", True),
+        (f"{FUNCTIONS}:app", "lambda:InvokeFunction", "*", True),
+        (f"{FUNCTIONS}:app-*", "lambda:InvokeFunction", f"{FUNCTIONS}:web-*", False),
+        ("arn:aws:s3:::*", "lambda:InvokeFunction", "*", False),
+        ("*", "lambda:InvokeFunction", f"{ACCOUNT_ARN}:role/*", False),
+        # This one is only allowed on "*".
+        (f"{FUNCTIONS}:app-*", "lambda:CreateEventSourceMapping", "*", True),
+        ("*", "lambda:CreateEventSourceMapping", f"{FUNCTIONS}:*", False),
+    ],
+)
+def test_lambda_combination_function_names(create_on, run_action, run_on, is_flagged):
+    found = lambda_actions(
+        PASS_ANY_ROLE, allow("lambda:CreateFunction", create_on), allow(run_action, run_on)
+    )
+    assert bool(found) == is_flagged
+
+
+def test_lambda_combination_other_statement_forms():
+    everything_but_iam = {"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}
+    not_resource = {"Effect": "Allow", "Action": "iam:PassRole", "NotResource": ALICE}
+    passed_to_lambda = {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}
+
+    assert lambda_actions(PASS_ANY_ROLE, everything_but_iam)
+    assert lambda_actions(not_resource, allow("LAMBDA:*"))
+    assert lambda_actions(PASS_ANY_ROLE | {"Effect": "Deny"}, CREATE_AND_INVOKE) == []
+    # The Lambda actions don't support iam:PassedToService, so here the condition denies them.
+    assert lambda_actions(allow(["iam:PassRole", "lambda:*"], "*", passed_to_lambda)) == []
+
+
+def test_lambda_combination_leaves_out_administrators():
+    assert lambda_actions(allow("*")) == []
+    assert lambda_actions(PASS_ANY_ROLE, CREATE_AND_INVOKE, allow("iam:*")) == []
+    # "*" on a bucket doesn't make anyone an administrator, and "*" with a condition only does for
+    # some requests. AWS's AWSMcpServiceActionsFullAccess has this one.
+    mcp_only = allow("*", "*", {"Bool": {"aws:IsMcpServiceAction": "true"}})
+    assert lambda_actions(PASS_ANY_ROLE, CREATE_AND_INVOKE, allow("*", "arn:aws:s3:::bucket/*"))
+    assert lambda_actions(PASS_ANY_ROLE, CREATE_AND_INVOKE, mcp_only)
+    assert lambda_actions(mcp_only) == []
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "expected"),
+    [
+        ("*", "", True),
+        ("app-*", "*-dev", True),
+        ("app-*", "web-*", False),
+        ("a?c", "ab*", True),
+        ("a?", "a", False),
+        ("a*b*c", "a*c", True),
+        ("abc", "abc", True),
+        ("abc", "abd", False),
+    ],
+)
+def test_overlap(a, b, expected):
+    assert _overlap(a, b) is expected
+    assert _overlap(b, a) is expected
+
+
+def put_policy(iam, kind, name, policy_name, *statements):
+    put = getattr(iam, f"put_{kind}_policy")
+    put(
+        **{f"{kind.title()}Name": name},
+        PolicyName=policy_name,
+        PolicyDocument=policy_doc(*statements),
+    )
+
+
+def test_lambda_combination_across_policies(iam):
+    """An inline, a customer-managed and an AWS-managed policy are checked together."""
+    arn = create_identity(iam, "role", "deploy")
+    managed = iam.create_policy(
+        PolicyName="pass-roles", PolicyDocument=policy_doc(PASS_ANY_ROLE)
+    )["Policy"]["Arn"]
+    iam.attach_role_policy(RoleName="deploy", PolicyArn=managed)
+    put_policy(iam, "role", "deploy", "run", CREATE_AND_INVOKE)
+    # AWS's own policy has the whole combination.
+    create_identity(iam, "role", "lambda-admin")
+    iam.attach_role_policy(RoleName="lambda-admin", PolicyArn=LAMBDA_FULL_ACCESS)
+    # Only part of it.
+    create_identity(iam, "role", "passer")
+    iam.attach_role_policy(RoleName="passer", PolicyArn=managed)
+
+    findings = provider_at().run_all_checks()
+    found = findings_for("AWS-IAM-009", findings)
+
+    assert len(findings) == 2  # and nothing from the other rules
+    assert set(found) == {"deploy", "lambda-admin"}
+    assert found["deploy"].severity is Severity.HIGH
+    assert found["deploy"].resource_type == "IAMRole"
+    assert found["deploy"].resource_id == arn
+    assert "iam:PassRole (in pass-roles)" in found["deploy"].description
+    assert "lambda:InvokeFunction (in run)" in found["deploy"].description
+
+
+def test_lambda_combination_through_groups(iam):
+    groups = {
+        "all": [PASS_ANY_ROLE, CREATE_AND_INVOKE],
+        "passers": [PASS_ANY_ROLE],
+        "admins": [allow("*")],
+    }
+    for name, statements in groups.items():
+        iam.create_group(GroupName=name)
+        put_policy(iam, "group", name, f"{name}-policy", *statements)
+    users = {
+        "in-flagged-group": ("all", []),  # the finding for the group is enough
+        "also-own": ("all", [PASS_ANY_ROLE, CREATE_AND_INVOKE]),
+        "split": ("passers", [CREATE_AND_INVOKE]),
+        "passer-only": ("passers", []),
+        "admin": ("admins", [PASS_ANY_ROLE, CREATE_AND_INVOKE]),
+    }
+    for name, (group, statements) in users.items():
+        iam.create_user(UserName=name)
+        iam.add_user_to_group(GroupName=group, UserName=name)
+        if statements:
+            put_policy(iam, "user", name, "own-policy", *statements)
+
+    found = findings_for("AWS-IAM-009", provider_at().run_all_checks())
+
+    assert set(found) == {"all", "also-own", "split"}
+    assert found["all"].description.startswith("Every member of group all ")
+    assert "passers-policy" in found["split"].description
+    assert "all-policy" not in found["also-own"].description
+
+
+def test_lambda_combination_ignores_service_linked_roles(iam):
+    iam.create_role(
+        RoleName="AWSServiceRoleForExample",
+        Path="/aws-service-role/example.amazonaws.com/",
+        AssumeRolePolicyDocument=trust_doc({"Service": "example.amazonaws.com"}),
+    )
+    iam.attach_role_policy(RoleName="AWSServiceRoleForExample", PolicyArn=LAMBDA_FULL_ACCESS)
+    assert provider_at().run_all_checks() == []
+
+
+def test_unreadable_aws_managed_policy_is_recorded_once(iam, fail_call):
+    for name in ("one", "two"):
+        create_identity(iam, "user", name)
+        iam.attach_user_policy(UserName=name, PolicyArn=LAMBDA_FULL_ACCESS)
+    fail_call("GetPolicy")
+    assert scan(provider_at()) == ([], [("AWS-IAM-009", "GetPolicy", LAMBDA_FULL_ACCESS)])
+
+
 # -- Provider output and CLI -------------------------------------------------------------------
 
 
@@ -672,12 +879,13 @@ def test_unreadable_policy_is_recorded(iam, fail_call):
     arn = create_admin_policy(iam)
     fail_call("GetPolicyVersion")
 
-    # Both rules that check policies may have missed something.
+    # Every rule that checks policies may have missed something.
     findings, errors = scan(provider_at())
     assert findings == []
     assert errors == [
         ("AWS-IAM-001", "GetPolicyVersion", arn),
         ("AWS-IAM-007", "GetPolicyVersion", arn),
+        ("AWS-IAM-009", "GetPolicyVersion", arn),
     ]
 
 
@@ -714,6 +922,7 @@ def test_failed_identity_listing_is_recorded_for_every_policy_rule(iam, fail_cal
         ("AWS-IAM-006", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-007", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-008", "GetAccountAuthorizationDetails", None),
+        ("AWS-IAM-009", "GetAccountAuthorizationDetails", None),
     ]
 
 
@@ -733,7 +942,11 @@ def test_findings_before_a_failed_page_are_kept(iam, monkeypatch):
     findings, errors = scan(provider_at())
 
     assert [f.resource_name for f in findings] == ["admin-star"]
-    assert errors == [("AWS-IAM-001", "ListPolicies", None), ("AWS-IAM-007", "ListPolicies", None)]
+    assert errors == [
+        ("AWS-IAM-001", "ListPolicies", None),
+        ("AWS-IAM-007", "ListPolicies", None),
+        ("AWS-IAM-009", "ListPolicies", None),
+    ]
 
 
 @pytest.mark.parametrize("operation", ["GetLoginProfile", "ListMFADevices"])

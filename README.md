@@ -18,12 +18,15 @@ A multi-cloud IAM governance and least-privilege auditing CLI built in Python an
 | `AWS-IAM-006` | CRITICAL | Users, groups and roles with the AWS-managed `IAMFullAccess` policy attached, which lets them grant themselves any permission |
 | `AWS-IAM-007` | CRITICAL / HIGH | The same policies as `AWS-IAM-001`, if one narrower IAM permission can be enough to become an administrator: because the holder can grant themselves any permission, such as with `iam:PutUserPolicy` (CRITICAL), or can take over someone else's access, such as with `iam:CreateAccessKey` (HIGH) |
 | `AWS-IAM-008` | HIGH | Users, groups and roles with the AWS-managed `PowerUserAccess` policy attached, which allows almost everything except managing IAM |
+| `AWS-IAM-009` | HIGH | Users, groups and roles that can run code as another role: they can give any role to a new Lambda function (`iam:PassRole` and `lambda:CreateFunction`) and run it, even if the permissions come from different policies |
 
 `AWS-IAM-007` looks for permissions that cover every user, group, role or policy, or the holder's own. It has limits:
 
 - It doesn't check whether a `Deny` statement, a permissions boundary or an organization policy blocks the permission, so it can flag someone who can't use it.
 - It doesn't flag permissions on other named resources, such as `iam:CreateAccessKey` on `user/bob`, even if `bob` is an administrator.
-- It doesn't look for combinations, such as `iam:PassRole` with `lambda:CreateFunction`, or for permissions outside IAM, such as `lambda:UpdateFunctionCode`.
+- It doesn't look for permissions outside IAM, such as `lambda:UpdateFunctionCode`.
+
+`AWS-IAM-009` has the first limit too. It also doesn't check whether Lambda can use a role with more access, and doesn't flag `iam:PassRole` on named roles or other services that run code as a role, such as EC2.
 
 ## Install
 

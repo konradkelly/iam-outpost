@@ -211,3 +211,21 @@ Anyone with full control of IAM can grant themselves any permission, so it is ra
 - **`AWS-IAM-008` (HIGH) - Power User Access Attachments:** Flag each user, group or role with the AWS-managed `PowerUserAccess` policy attached, in any AWS partition. A customer-managed policy with the same name does not count.
 - **Severity:** `HIGH`, because the policy allows every action except managing IAM, AWS Organizations and account settings. `AWS-IAM-001` gives a customer's own policy with the same permissions the same severity.
 - **Failed reads:** If `get_account_authorization_details()` fails, record it for `AWS-IAM-008` too.
+
+## 17. v1.7: Dangerous Permission Combinations (implemented)
+**`AWS-IAM-009` (HIGH) - Running Code as Another Role Through Lambda** flags each user, group or role that can create a Lambda function, give it any role, and run it. The function's code then has that role's permissions, which may be more than its creator has.
+- **Combination:** All three of:
+  - `iam:PassRole`, to give the function a role
+  - `lambda:CreateFunction`
+  - a way to run the function: `lambda:InvokeFunction`, `lambda:AddPermission` (lets someone else invoke it) or `lambda:CreateEventSourceMapping` (runs it when a message arrives, such as from a queue)
+- **Checked for each user, group or role, not for each policy:** The permissions can come from different policies. Combine its inline, customer-managed and AWS-managed policies, and for a user, those of its groups. If a group has the combination, report the group, and not its members unless their own policies also have it. Policies that nobody has are not flagged.
+- **Severity:** `HIGH`, because it depends on a role that Lambda can use having more access.
+- **Resources:** `iam:PassRole` must cover every role in the account. `lambda:CreateFunction` can be limited to some function names, because the holder chooses the name of a new function, but the permission to run it must cover one of the same names. `lambda:CreateEventSourceMapping` only works with `*`. Treat `NotResource` as every resource.
+- **Actions:** As in section 15, and also `NotAction`, so `PowerUserAccess` with `iam:PassRole` is flagged.
+- **Conditions that count:** The operators are those in section 11.3.
+  - `iam:PassedToService`, if it leaves out `lambda.amazonaws.com`
+  - A condition key that the action does not support, because AWS then denies the action
+  - Resource tags do not count for `iam:PassRole`, because AWS documents them as unreliable for it
+- **Left out:** Anyone who already has full control of IAM, with no conditions, and service-linked roles, which only AWS can change. A statement that gives full control of IAM with a condition does not count towards the combination.
+- **Not evaluated:** `Deny` statements, permissions boundaries, organization policies, whether Lambda can use a more powerful role, `iam:PassRole` on named roles, other services that run code as a role, such as EC2, and changes to existing functions.
+- **Failed reads:** A failed read of a policy, or of `get_account_authorization_details()`, is recorded for `AWS-IAM-009` too.
