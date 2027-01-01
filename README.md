@@ -20,6 +20,8 @@ A multi-cloud IAM governance and least-privilege auditing CLI built in Python an
 | `AWS-IAM-008` | HIGH | Users, groups and roles with the AWS-managed `PowerUserAccess` policy attached, which allows almost everything except managing IAM |
 | `AWS-IAM-009` | HIGH | Users, groups and roles that can run code as another role: they can give any role to a new Lambda function (`iam:PassRole` and `lambda:CreateFunction`) and run it, even if the permissions come from different policies |
 | `AWS-IAM-010` | HIGH | The same, through EC2: users, groups and roles that can start a new instance with any role (`iam:PassRole` and `ec2:RunInstances` or `ec2:RequestSpotInstances`) |
+| `AWS-IAM-011` | CRITICAL | A root user with an access key |
+| `AWS-IAM-012` | CRITICAL | A root user with a password and no MFA device. Accounts in an AWS organization whose root password was removed are not flagged |
 
 `AWS-IAM-007` looks for permissions that cover every user, group, role or policy, or the holder's own. It has limits:
 

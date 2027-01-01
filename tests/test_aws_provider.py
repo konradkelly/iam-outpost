@@ -31,7 +31,26 @@ POWER_USER_ACCESS = "arn:aws:iam::aws:policy/PowerUserAccess"
 
 
 @pytest.fixture
-def iam(monkeypatch, tmp_path):
+def root_summary(monkeypatch):
+    """What GetAccountSummary says about the root user. Secure, unless a test changes it.
+
+    moto always says that the root user has no MFA, and leaves out whether it has a password.
+    """
+    values = {"AccountAccessKeysPresent": 0, "AccountMFAEnabled": 1, "AccountPasswordPresent": 1}
+    original = BaseClient._make_api_call
+
+    def fake(self, operation_name, kwargs):
+        response = original(self, operation_name, kwargs)
+        if operation_name == "GetAccountSummary":
+            response["SummaryMap"].update(values)
+        return response
+
+    monkeypatch.setattr(BaseClient, "_make_api_call", fake)
+    return values
+
+
+@pytest.fixture
+def iam(monkeypatch, tmp_path, root_summary):
     """A mocked IAM client, isolated from any real AWS config or credentials on this machine."""
     for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN"):
         monkeypatch.delenv(var, raising=False)
@@ -912,6 +931,53 @@ def test_lambda_and_ec2_combinations_are_separate_findings(iam):
     )
 
 
+# -- AWS-IAM-011 and 012: the root user --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("access_keys", "mfa", "password", "expected"),
+    [
+        (0, 1, 1, []),
+        (1, 1, 1, ["AWS-IAM-011"]),
+        (0, 0, 1, ["AWS-IAM-012"]),
+        (1, 0, 1, ["AWS-IAM-011", "AWS-IAM-012"]),
+        # A member account of an AWS organization, with its root password removed.
+        (0, 0, 0, []),
+        (1, 0, 0, ["AWS-IAM-011"]),
+    ],
+)
+def test_root_user(iam, root_summary, access_keys, mfa, password, expected):
+    root_summary.update(
+        AccountAccessKeysPresent=access_keys, AccountMFAEnabled=mfa, AccountPasswordPresent=password
+    )
+
+    findings = provider_at().run_all_checks()
+
+    assert [f.rule_id for f in findings] == expected
+    for finding in findings:
+        assert finding.severity is Severity.CRITICAL
+        assert finding.resource_type == "IAMRootUser"
+        assert finding.resource_name == "root"
+        assert finding.resource_id == f"arn:aws:iam::{MOTO_ACCOUNT_ID}:root"
+
+
+def test_root_password_is_assumed_if_aws_does_not_say(iam, root_summary):
+    root_summary["AccountMFAEnabled"] = 0
+    del root_summary["AccountPasswordPresent"]
+    assert set(findings_for("AWS-IAM-012", provider_at().run_all_checks())) == {"root"}
+
+
+def test_root_finding_uses_the_partition_of_the_account(iam, root_summary, monkeypatch):
+    root_summary["AccountAccessKeysPresent"] = 1
+    provider = provider_at()
+    arn = f"arn:aws-us-gov:sts::{MOTO_ACCOUNT_ID}:assumed-role/audit/session"
+    monkeypatch.setattr(provider, "_caller", {"Account": MOTO_ACCOUNT_ID, "Arn": arn})
+
+    (finding,) = provider.check_root_access_keys()
+
+    assert finding.resource_id == f"arn:aws-us-gov:iam::{MOTO_ACCOUNT_ID}:root"
+
+
 # -- Provider output and CLI -------------------------------------------------------------------
 
 
@@ -1102,6 +1168,27 @@ def test_unknown_account_id_is_recorded(iam, fail_call):
     fail_call("GetCallerIdentity")
     _, errors = scan(provider_at())
     assert errors == [("AWS-IAM-002", "GetCallerIdentity", None)]
+
+
+def test_unreadable_account_summary_is_recorded_for_both_root_rules(iam, fail_call):
+    fail_call("GetAccountSummary")
+    assert scan(provider_at()) == (
+        [],
+        [("AWS-IAM-011", "GetAccountSummary", None), ("AWS-IAM-012", "GetAccountSummary", None)],
+    )
+
+
+def test_root_user_is_reported_without_the_account_id(iam, root_summary, fail_call):
+    root_summary["AccountAccessKeysPresent"] = 1
+    fail_call("GetCallerIdentity")
+
+    findings, errors = scan(provider_at())
+
+    assert [(f.rule_id, f.resource_id) for f in findings] == [("AWS-IAM-011", "root")]
+    assert errors == [
+        ("AWS-IAM-002", "GetCallerIdentity", None),
+        ("AWS-IAM-011", "GetCallerIdentity", None),
+    ]
 
 
 def test_resource_deleted_during_scan_is_not_an_error(iam, fail_call):

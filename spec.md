@@ -246,3 +246,12 @@ Anyone with full control of IAM can grant themselves any permission, so it is ra
   - A condition key that the action does not support
 - **Not evaluated:** As in section 17, and also whether the more powerful role has an instance profile, which EC2 needs, and changes to existing instances, such as with `ec2:AssociateIamInstanceProfile`. In AWS China, an `iam:PassedToService` condition that only lists `ec2.amazonaws.com.cn` is treated as leaving EC2 out.
 - **Failed reads:** As in section 17, recorded for `AWS-IAM-010` too.
+
+## 19. v1.9: Root User (implemented)
+The root user has full access to the account, and IAM policies can't limit it. Both rules read `iam.get_account_summary()`.
+- **`AWS-IAM-011` (CRITICAL) - Root Access Keys:** Flag the account if `AccountAccessKeysPresent` is not `0`. AWS doesn't document whether that includes inactive keys, so the finding doesn't say that the key is active.
+- **`AWS-IAM-012` (CRITICAL) - Root User Without MFA:** Flag the account if `AccountMFAEnabled` is `0`, unless `AccountPasswordPresent` is `0`. Member accounts of an AWS organization can have no root credentials, so there is no sign-in to protect. AWS Security Hub's control IAM.9 also passes accounts without root credentials. If `AccountPasswordPresent` is missing, assume there is a password.
+- **Separate rules:** Accepting one in a suppressions file does not accept the other.
+- **Resource:** `resource_type` is `IAMRootUser`, `resource_name` is `root` and `resource_id` is the root user's ARN, in the account's own partition. If the account ID can't be read, report the finding with `root` as its `resource_id`, and record the failed read.
+- **Not evaluated:** Root signing certificates, the type of MFA device, and when the root user last signed in.
+- **Failed reads:** If `get_account_summary()` fails, record it for both rules.

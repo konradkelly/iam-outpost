@@ -1,4 +1,4 @@
-"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-010."""
+"""AWS IAM provider: least-privilege and hygiene checks AWS-IAM-001 to AWS-IAM-012."""
 
 import json
 import logging
@@ -661,6 +661,8 @@ class AWSProvider(CloudProvider):
         self.iam = self.session.client("iam")
         # Injectable so tests can age access keys without waiting 90 days.
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._caller: dict | None = None
+        self._account_summary: dict[str, int] | None = None
         self._users: list[dict] | None = None
         self._identities: list[Identity] | None = None
         self._managed_policies: list[PermissionsPolicy] | None = None
@@ -682,6 +684,8 @@ class AWSProvider(CloudProvider):
             self.check_power_user_access,
             self.check_lambda_escalation,
             self.check_ec2_escalation,
+            self.check_root_access_keys,
+            self.check_root_mfa,
         )
         self.errors = []
         findings: list[Finding] = []
@@ -858,17 +862,34 @@ class AWSProvider(CloudProvider):
         self._aws_managed_documents[arn] = document
         return document
 
+    def _caller_identity(self, rule_id: str) -> dict | None:
+        """The account ID and ARN that the scan runs as."""
+        if self._caller is None:
+            try:
+                self._caller = self.session.client("sts").get_caller_identity()
+            except (ClientError, BotoCoreError) as err:
+                # Not cached, so the failure is recorded for every rule it affects.
+                self._record_error(rule_id, err)
+        return self._caller
+
     def _account_id(self, rule_id: str) -> str | None:
-        try:
-            return self.session.client("sts").get_caller_identity()["Account"]
-        except (ClientError, BotoCoreError) as err:
+        caller = self._caller_identity(rule_id)
+        if caller is None:
             logger.warning(
-                "Could not determine the account ID (%s); every root principal in a trust "
-                "policy will be treated as cross-account.",
-                err,
+                "Could not determine the account ID; every root principal in a trust "
+                "policy will be treated as cross-account."
             )
-            self._record_error(rule_id, err)
             return None
+        return caller["Account"]
+
+    def _read_account_summary(self, rule_id: str) -> dict[str, int] | None:
+        if self._account_summary is None:
+            try:
+                self._account_summary = self.iam.get_account_summary()["SummaryMap"]
+            except ClientError as err:
+                # Not cached, so the failure is recorded for every rule it affects.
+                self._record_error(rule_id, err)
+        return self._account_summary
 
     def _finding(self, **kwargs: Any) -> Finding:
         return Finding(provider=self.provider_name, **kwargs)
@@ -1188,3 +1209,54 @@ class AWSProvider(CloudProvider):
                 )
             )
         return findings
+
+    # -- AWS-IAM-011 and AWS-IAM-012 -------------------------------------------------------
+
+    def check_root_access_keys(self) -> list[Finding]:
+        summary = self._read_account_summary("AWS-IAM-011")
+        if summary is None or not summary.get("AccountAccessKeysPresent"):
+            return []
+        return [
+            self._root_finding(
+                rule_id="AWS-IAM-011",
+                title="Root user has an access key",
+                description="The account's root user has an access key. Anyone who gets the key "
+                "has full access to the account, and IAM policies can't limit it.",
+                remediation="Move anything that uses the key to an IAM role, then delete the key.",
+            )
+        ]
+
+    def check_root_mfa(self) -> list[Finding]:
+        summary = self._read_account_summary("AWS-IAM-012")
+        if summary is None or summary.get("AccountMFAEnabled"):
+            return []
+        # Accounts in an AWS organization can have no root password, so there is no sign-in to
+        # protect. If AWS doesn't say, assume there is one.
+        if not summary.get("AccountPasswordPresent", 1):
+            return []
+        return [
+            self._root_finding(
+                rule_id="AWS-IAM-012",
+                title="Root user has no MFA device",
+                description="The account's root user, which has full access to the account, can "
+                "sign in with only a password.",
+                remediation="Enable an MFA device for the root user, preferably a passkey or "
+                "security key. For a member account of an AWS organization, consider removing "
+                "its root user credentials instead.",
+            )
+        ]
+
+    def _root_finding(self, *, rule_id: str, **kwargs: Any) -> Finding:
+        caller = self._caller_identity(rule_id)
+        resource_id = "root"  # if the account ID can't be read, which is already recorded
+        if caller:
+            partition = caller["Arn"].split(":")[1]
+            resource_id = f"arn:{partition}:iam::{caller['Account']}:root"
+        return self._finding(
+            rule_id=rule_id,
+            severity=Severity.CRITICAL,
+            resource_type="IAMRootUser",
+            resource_name="root",
+            resource_id=resource_id,
+            **kwargs,
+        )
