@@ -220,12 +220,29 @@ Anyone with full control of IAM can grant themselves any permission, so it is ra
   - a way to run the function: `lambda:InvokeFunction`, `lambda:AddPermission` (lets someone else invoke it) or `lambda:CreateEventSourceMapping` (runs it when a message arrives, such as from a queue)
 - **Checked for each user, group or role, not for each policy:** The permissions can come from different policies. Combine its inline, customer-managed and AWS-managed policies, and for a user, those of its groups. If a group has the combination, report the group, and not its members unless their own policies also have it. Policies that nobody has are not flagged.
 - **Severity:** `HIGH`, because it depends on a role that Lambda can use having more access.
-- **Resources:** `iam:PassRole` must cover every role in the account. `lambda:CreateFunction` can be limited to some function names, because the holder chooses the name of a new function, but the permission to run it must cover one of the same names. `lambda:CreateEventSourceMapping` only works with `*`. Treat `NotResource` as every resource.
+- **Resources:** `iam:PassRole` must cover every role in the account. `lambda:CreateFunction` can be limited to some function names, because the holder chooses the name of a new function, but the permission to run it must cover one of the same names. `lambda:CreateEventSourceMapping` only works with `*`. Treat `NotResource` as every resource. Compare ARNs one part at a time, so a `*` for the region cannot also match part of the name.
 - **Actions:** As in section 15, and also `NotAction`, so `PowerUserAccess` with `iam:PassRole` is flagged.
 - **Conditions that count:** The operators are those in section 11.3.
   - `iam:PassedToService`, if it leaves out `lambda.amazonaws.com`
   - A condition key that the action does not support, because AWS then denies the action
   - Resource tags do not count for `iam:PassRole`, because AWS documents them as unreliable for it
 - **Left out:** Anyone who already has full control of IAM, with no conditions, and service-linked roles, which only AWS can change. A statement that gives full control of IAM with a condition does not count towards the combination.
-- **Not evaluated:** `Deny` statements, permissions boundaries, organization policies, whether Lambda can use a more powerful role, `iam:PassRole` on named roles, other services that run code as a role, such as EC2, and changes to existing functions.
+- **Not evaluated:** `Deny` statements, permissions boundaries, organization policies, whether Lambda can use a more powerful role, `iam:PassRole` on named roles, other services that run code as a role (section 18 covers EC2), and changes to existing functions.
 - **Failed reads:** A failed read of a policy, or of `get_account_authorization_details()`, is recorded for `AWS-IAM-009` too.
+
+## 18. v1.8: Running Code as Another Role Through EC2 (implemented)
+**`AWS-IAM-010` (HIGH) - Running Code as Another Role Through EC2** flags each user, group or role that can start an EC2 instance with any role. An instance runs the startup script it is given, so that script has the role's permissions, which may be more than the person who started it has. It works like `AWS-IAM-009` (section 17), with these differences:
+- **Combination:** Both of:
+  - `iam:PassRole`, to give the instance a role
+  - a way to start one: `ec2:RunInstances` or `ec2:RequestSpotInstances`
+- **A separate rule:** Accepting one service in a suppressions file does not accept the other. Someone with both combinations gets a finding for each.
+- **Resources:** AWS checks a launch against several resources, so each must be covered, by one statement or by several:
+  - `ec2:RunInstances`: an image, a subnet, and any new instance and network interface
+  - `ec2:RequestSpotInstances`: an image and any new Spot request
+  - Volumes, security groups and key pairs are not checked, because not every launch needs them
+- **Conditions that count:**
+  - `iam:PassedToService`, if it leaves out `ec2.amazonaws.com`
+  - `ec2:InstanceProfile` on `ec2:RunInstances`, unless it allows every instance profile
+  - A condition key that the action does not support
+- **Not evaluated:** As in section 17, and also whether the more powerful role has an instance profile, which EC2 needs, and changes to existing instances, such as with `ec2:AssociateIamInstanceProfile`. In AWS China, an `iam:PassedToService` condition that only lists `ec2.amazonaws.com.cn` is treated as leaving EC2 out.
+- **Failed reads:** As in section 17, recorded for `AWS-IAM-010` too.

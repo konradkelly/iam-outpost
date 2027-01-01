@@ -16,6 +16,7 @@ from iam_outpost.providers.aws import (
     TAKEOVER_ACTIONS,
     AWSProvider,
     _overlap,
+    find_ec2_escalation,
     find_escalation_statements,
     find_lambda_escalation,
     find_risky_trust_statements,
@@ -595,6 +596,7 @@ def test_privilege_escalation_findings(iam):
 # -- AWS-IAM-009: running code as another role through Lambda -----------------------------------
 
 FUNCTIONS = f"arn:aws:lambda:us-east-1:{MOTO_ACCOUNT_ID}:function"
+ANY_REGION = f"arn:aws:lambda:*:{MOTO_ACCOUNT_ID}:function"
 PASS_ANY_ROLE = {"Effect": "Allow", "Action": "iam:PassRole", "Resource": "*"}
 CREATE_AND_INVOKE = {
     "Effect": "Allow",
@@ -658,6 +660,12 @@ def test_lambda_combination_pass_role_limits(resource, condition, is_flagged):
         (f"{FUNCTIONS}:app-*", "lambda:InvokeFunction", f"{FUNCTIONS}:*-dev", True),
         (f"{FUNCTIONS}:app", "lambda:InvokeFunction", "*", True),
         (f"{FUNCTIONS}:app-*", "lambda:InvokeFunction", f"{FUNCTIONS}:web-*", False),
+        # The same with any region. A "*" there doesn't reach into the function's name.
+        (f"{ANY_REGION}:app-*", "lambda:InvokeFunction", f"{ANY_REGION}:app-*", True),
+        (f"{ANY_REGION}:app-*", "lambda:InvokeFunction", f"{FUNCTIONS}:app-1", True),
+        (f"{ANY_REGION}:app-*", "lambda:InvokeFunction", f"{ANY_REGION}:web-*", False),
+        ("*", "lambda:InvokeFunction", f"{ANY_REGION.removesuffix('function')}layer:*", False),
+        ("arn:aws:lambda:*", "lambda:InvokeFunction", "arn:aws:lambda*", True),
         ("arn:aws:s3:::*", "lambda:InvokeFunction", "*", False),
         ("*", "lambda:InvokeFunction", f"{ACCOUNT_ARN}:role/*", False),
         # This one is only allowed on "*".
@@ -789,12 +797,119 @@ def test_lambda_combination_ignores_service_linked_roles(iam):
     assert provider_at().run_all_checks() == []
 
 
-def test_unreadable_aws_managed_policy_is_recorded_once(iam, fail_call):
+def test_unreadable_aws_managed_policy_is_recorded_once_per_rule(iam, fail_call):
     for name in ("one", "two"):
         create_identity(iam, "user", name)
         iam.attach_user_policy(UserName=name, PolicyArn=LAMBDA_FULL_ACCESS)
     fail_call("GetPolicy")
-    assert scan(provider_at()) == ([], [("AWS-IAM-009", "GetPolicy", LAMBDA_FULL_ACCESS)])
+    assert scan(provider_at()) == (
+        [],
+        [
+            ("AWS-IAM-009", "GetPolicy", LAMBDA_FULL_ACCESS),
+            ("AWS-IAM-010", "GetPolicy", LAMBDA_FULL_ACCESS),
+        ],
+    )
+
+
+# -- AWS-IAM-010: running code as another role through EC2 --------------------------------------
+
+EC2 = f"arn:aws:ec2:*:{MOTO_ACCOUNT_ID}"
+ANY_PROFILE = f"{ACCOUNT_ARN}:instance-profile/*"
+
+
+def ec2_actions(*statements):
+    policies = [(f"policy-{i}", {"Statement": s}) for i, s in enumerate(statements)]
+    return [grant["action"] for grant in find_ec2_escalation(policies, ALICE)]
+
+
+@pytest.mark.parametrize("launch", ["ec2:RunInstances", "ec2:RequestSpotInstances"])
+def test_ec2_combination_needs_both_permissions(launch):
+    assert ec2_actions(PASS_ANY_ROLE, allow(launch)) == ["iam:PassRole", launch]
+    assert ec2_actions(PASS_ANY_ROLE) == []
+    assert ec2_actions(allow(launch)) == []
+    assert ec2_actions(PASS_ANY_ROLE, allow("ec2:StartInstances")) == []
+
+
+def test_ec2_combination_with_ec2_wildcard():
+    found = ["iam:PassRole", "ec2:RunInstances", "ec2:RequestSpotInstances"]
+    assert ec2_actions(PASS_ANY_ROLE, allow("ec2:*")) == found
+    one_role = allow("iam:PassRole", f"{ACCOUNT_ARN}:role/web-server")
+    assert ec2_actions(one_role, allow("ec2:*")) == []
+
+
+@pytest.mark.parametrize(
+    ("resources", "is_flagged"),
+    [
+        (["image/*", "instance/*", "network-interface/*", "subnet/*"], True),
+        # The holder picks the image and subnet, so one of each is enough.
+        (["image/ami-1", "instance/*", "network-interface/*", "subnet/subnet-1"], True),
+        # Each of the four is needed.
+        (["instance/*", "network-interface/*", "subnet/*"], False),
+        (["image/*", "network-interface/*", "subnet/*"], False),
+        (["image/*", "instance/*", "subnet/*"], False),
+        (["image/*", "instance/*", "network-interface/*"], False),
+        # An existing instance, not a new one.
+        (["image/*", "instance/i-1", "network-interface/*", "subnet/*"], False),
+    ],
+)
+def test_ec2_combination_launch_resources(resources, is_flagged):
+    arns = [
+        f"arn:aws:ec2:us-east-1::{r}" if r.startswith("image/") else f"{EC2}:{r}"
+        for r in resources
+    ]
+    assert bool(ec2_actions(PASS_ANY_ROLE, allow("ec2:RunInstances", arns))) == is_flagged
+    # The same when each is in a statement of its own.
+    split = [allow("ec2:RunInstances", arn) for arn in arns]
+    assert bool(ec2_actions(PASS_ANY_ROLE, *split)) == is_flagged
+
+
+@pytest.mark.parametrize(
+    ("pass_condition", "launch_condition", "is_flagged"),
+    [
+        ({"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}, None, True),
+        ({"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}, None, False),
+        # Limits which roles a new instance can have.
+        (None, {"ArnLike": {"ec2:InstanceProfile": ANY_PROFILE}}, True),
+        (None, {"ArnLike": {"ec2:InstanceProfile": f"{ACCOUNT_ARN}:instance-profile/web"}}, False),
+        (None, {"ArnEquals": {"ec2:InstanceProfile": f"{ANY_PROFILE[:-1]}web-*"}}, False),
+        # Limits the instance, but not its role.
+        (None, {"StringEquals": {"ec2:InstanceType": "t3.micro"}}, True),
+        # ec2:RunInstances doesn't support this key, so the condition denies it.
+        (None, {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}, False),
+    ],
+)
+def test_ec2_combination_conditions(pass_condition, launch_condition, is_flagged):
+    found = ec2_actions(
+        allow("iam:PassRole", "*", pass_condition), allow("ec2:RunInstances", "*", launch_condition)
+    )
+    assert bool(found) == is_flagged
+
+
+def test_lambda_and_ec2_combinations_are_separate_findings(iam):
+    run_instances = allow("ec2:RunInstances")
+    roles = {
+        "ec2-only": [PASS_ANY_ROLE, run_instances],
+        "lambda-only": [PASS_ANY_ROLE, CREATE_AND_INVOKE],
+        "both": [PASS_ANY_ROLE, run_instances, CREATE_AND_INVOKE],
+        "admin": [allow("*")],
+    }
+    for name, statements in roles.items():
+        create_identity(iam, "role", name)
+        for i, statement in enumerate(statements):
+            put_policy(iam, "role", name, f"{name}-{i}", statement)
+
+    findings = provider_at().run_all_checks()
+    found = findings_for("AWS-IAM-010", findings)
+
+    assert set(found) == {"ec2-only", "both"}
+    assert set(findings_for("AWS-IAM-009", findings)) == {"lambda-only", "both"}
+    assert found["both"].severity is Severity.HIGH
+    assert found["both"].title == "Can run code as another role through EC2"
+    assert found["both"].description == (
+        "Role both can start an EC2 instance with any role that EC2 can use, and run code with "
+        "that role's permissions. "
+        "Allowed by iam:PassRole (in both-0), ec2:RunInstances (in both-1)."
+    )
 
 
 # -- Provider output and CLI -------------------------------------------------------------------
@@ -886,6 +1001,7 @@ def test_unreadable_policy_is_recorded(iam, fail_call):
         ("AWS-IAM-001", "GetPolicyVersion", arn),
         ("AWS-IAM-007", "GetPolicyVersion", arn),
         ("AWS-IAM-009", "GetPolicyVersion", arn),
+        ("AWS-IAM-010", "GetPolicyVersion", arn),
     ]
 
 
@@ -923,6 +1039,7 @@ def test_failed_identity_listing_is_recorded_for_every_policy_rule(iam, fail_cal
         ("AWS-IAM-007", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-008", "GetAccountAuthorizationDetails", None),
         ("AWS-IAM-009", "GetAccountAuthorizationDetails", None),
+        ("AWS-IAM-010", "GetAccountAuthorizationDetails", None),
     ]
 
 
@@ -946,6 +1063,7 @@ def test_findings_before_a_failed_page_are_kept(iam, monkeypatch):
         ("AWS-IAM-001", "ListPolicies", None),
         ("AWS-IAM-007", "ListPolicies", None),
         ("AWS-IAM-009", "ListPolicies", None),
+        ("AWS-IAM-010", "ListPolicies", None),
     ]
 
 
