@@ -84,6 +84,18 @@ JSON output is one object:
 
 The scan only reads IAM. It needs `iam:List*`, `iam:Get*` and `sts:GetCallerIdentity`; the AWS-managed `SecurityAudit` policy covers these.
 
+### Signing in with `aws login`
+
+The scan uses your usual AWS credentials. To avoid long-lived access keys, sign in through the browser with `aws login`, which needs AWS CLI 2.32.0 or later. Python also needs an extra package to read those credentials:
+
+```bash
+pip install "botocore[crt]"
+aws login --profile audit
+iam_outpost --profile audit
+```
+
+Use a profile that has no access keys in `~/.aws/credentials`, because those are used first. A sign-in lasts up to 12 hours. Unless you are an administrator, you also need the AWS-managed `SignInLocalDevelopmentAccess` policy.
+
 ### Suppressing accepted findings
 
 To accept a finding, such as an intentional admin role, add it to a TOML file and pass the file with `--suppressions`:
